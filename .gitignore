@@ -1,0 +1,7 @@
+/target/
+**/target/
+/audit/
+**/*.log
+.DS_Store
+Thumbs.db
+build_errors.txt

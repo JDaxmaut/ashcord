@@ -1,0 +1,50 @@
+[workspace]
+resolver = "2"
+members = [
+  "crates/ashcord-core",
+  "crates/ashcord-media",
+  "crates/ashcord-plugins",
+  "crates/ashcord-ui",
+  "apps/ashcord-desktop",
+]
+# Keep the legacy web prototype and standalone MVP demo out of default workspace build.
+exclude = ["ashcord", "ashcord/denoise-wasm", "crates/ashcord-dsp-mvp"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+authors = ["Ashcord contributors"]
+
+[workspace.dependencies]
+anyhow = "1"
+thiserror = "2"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+toml = "0.8"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time", "fs"] }
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls", "blocking", "multipart"] }
+crossbeam-channel = "0.5"
+parking_lot = "0.12"
+directories = "6"
+uuid = { version = "1", features = ["v4", "serde"] }
+chrono = { version = "0.4", default-features = false, features = ["clock", "serde"] }
+notify = "7"
+nnnoiseless = { version = "0.5", default-features = false }
+cpal = "0.15"
+ringbuf = "0.4"
+iced = { version = "0.13", features = ["tokio", "advanced", "image"] }
+
+ashcord-core = { path = "crates/ashcord-core" }
+ashcord-media = { path = "crates/ashcord-media" }
+ashcord-plugins = { path = "crates/ashcord-plugins" }
+ashcord-ui = { path = "crates/ashcord-ui" }
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+strip = true
+

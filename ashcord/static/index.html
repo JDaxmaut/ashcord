@@ -1,0 +1,78 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>CrabCord</title>
+<link rel="stylesheet" href="style.css">
+<link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'><text y='.9em' font-size='90'>🦀</text></svg>">
+</head>
+<body>
+<!-- Login -->
+<div id="login" class="login-overlay">
+  <div class="login-card">
+    <div class="login-logo">🦀</div>
+    <h1>CrabCord</h1>
+    <p class="login-sub">Свой бэкенд. Свой UI. Шумодав RNNoise.<br>Никаких третьих сторон.</p>
+    <input id="nick" type="text" maxlength="32" placeholder="Твой ник" autocomplete="off">
+    <button id="join-btn">Войти</button>
+  </div>
+</div>
+
+<!-- App -->
+<div id="app" class="app hidden">
+  <aside class="sidebar">
+    <div class="brand">🦀 CrabCord</div>
+    <div class="section-label">Текстовые каналы</div>
+    <div class="channel active"># general</div>
+    <div class="section-label">Голосовые каналы</div>
+    <div class="channel voice-channel" id="voice-channel">
+      <span>🔊 Голосовая</span>
+      <span class="voice-count" id="voice-count"></span>
+    </div>
+    <div class="voice-members" id="voice-members"></div>
+    <div class="spacer"></div>
+    <div class="user-panel">
+      <div class="avatar" id="my-avatar">?</div>
+      <div class="user-info">
+        <div class="username" id="my-name">…</div>
+        <div class="user-status" id="conn-status">подключение…</div>
+      </div>
+    </div>
+  </aside>
+
+  <main class="main">
+    <header class="chat-header">
+      <span class="hash">#</span> general
+      <span class="topic">добро пожаловать в крабовый чат</span>
+    </header>
+    <div class="messages" id="messages"></div>
+    <div class="composer">
+      <input id="msg-input" type="text" maxlength="2000" placeholder="Написать в #general" autocomplete="off">
+      <button id="send-btn">➤</button>
+    </div>
+  </main>
+
+  <aside class="members">
+    <div class="section-label" id="members-label">Участники</div>
+    <div id="member-list"></div>
+  </aside>
+</div>
+
+<!-- Voice bar -->
+<div id="voice-bar" class="voice-bar hidden">
+  <div class="voice-status">
+    <span class="voice-dot"></span>
+    <span id="voice-status-text">Голос: подключено</span>
+    <span class="ns-badge" id="ns-badge">RNNoise ON</span>
+  </div>
+  <div class="level-meter"><div class="level-fill" id="level-fill"></div></div>
+  <button id="ns-toggle" class="vbtn active" title="Шумоподавление RNNoise">🎙 Шумодав</button>
+  <button id="mute-btn" class="vbtn" title="Микрофон">🎤 Микрофон</button>
+  <button id="leave-btn" class="vbtn danger" title="Отключиться">📵 Выйти</button>
+</div>
+
+<div id="toast" class="toast hidden"></div>
+<script src="app.js"></script>
+</body>
+</html>

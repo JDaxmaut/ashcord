@@ -1,0 +1,16 @@
+{
+  "id": "hello-panel",
+  "name": "Hello Panel",
+  "version": "0.1.0",
+  "api_version": 1,
+  "description": "Sample declarative plugin manifest for Ashcord plugin manager UI.",
+  "kind": "declarative",
+  "permissions": {
+    "read_messages": false,
+    "modify_messages": false,
+    "ui_panels": true,
+    "commands": true,
+    "network": false,
+    "filesystem": false
+  }
+}

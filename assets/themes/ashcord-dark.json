@@ -1,0 +1,17 @@
+{
+  "name": "Ashcord Dark",
+  "tokens": {
+    "bg": "#1e1f22",
+    "bg_alt": "#2b2d31",
+    "surface": "#313338",
+    "surface_hover": "#3a3d44",
+    "text": "#f2f3f5",
+    "muted_text": "#b5bac1",
+    "accent": "#5865f2",
+    "danger": "#f23f43",
+    "success": "#23a55a",
+    "radius": 8.0,
+    "spacing": 8.0,
+    "font_scale": 1.0
+  }
+}

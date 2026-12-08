@@ -1,0 +1,21 @@
+[workspace]
+
+[package]
+name = "denoise-wasm"
+version = "0.1.0"
+edition = "2021"
+description = "RNNoise (nnnoiseless) compiled to WASM for CrabCord mic noise suppression"
+license = "BSD-3-Clause"
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+nnnoiseless = "0.5"
+
+[profile.release]
+opt-level = 3
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = true
