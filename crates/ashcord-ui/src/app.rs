@@ -2125,6 +2125,7 @@ impl AshcordApp {
                 column![
                     text("Friends").size(20).color(TEXT),
                     text(self.rest_status.clone()).size(12).color(MUTED),
+                    text(self.gateway_status.clone()).size(11).color(MUTED),
                 ]
                 .spacing(2),
                 Space::with_width(Length::Fill),
@@ -2152,13 +2153,64 @@ impl AshcordApp {
         });
 
         let mut list = column![].spacing(8).padding(16);
+
+        if !self.dm_channels.is_empty() {
+            list = list.push(text("DIRECT MESSAGES").size(11).color(MUTED));
+            for dm in &self.dm_channels {
+                let selected = self.selected_dm_channel.as_deref() == Some(dm.id.as_str());
+                let avatar =
+                    self.avatar_view(&dm.name, None, 34.0, Color::from_rgb(0.45, 0.55, 0.75));
+                let label = column![
+                    text(dm.name.clone()).size(14).color(TEXT),
+                    text("Direct message").size(11).color(MUTED),
+                ]
+                .spacing(1);
+                list = list.push(
+                    button(row![avatar, label].spacing(10).align_y(Alignment::Center))
+                        .on_press(Message::SelectDmChannel(dm.id.clone()))
+                        .width(Length::Fill)
+                        .padding([8, 10])
+                        .style(move |_, status| {
+                            let background = if selected {
+                                Some(iced::Background::Color(BG_CARD))
+                            } else if status == button::Status::Hovered {
+                                Some(iced::Background::Color(BG_PANEL))
+                            } else {
+                                Some(iced::Background::Color(BG_CHAT))
+                            };
+                            button::Style {
+                                background,
+                                border: Border {
+                                    radius: 8.0.into(),
+                                    ..Default::default()
+                                },
+                                ..Default::default()
+                            }
+                        }),
+                );
+            }
+            list = list.push(Space::with_height(10));
+        }
+
+        list = list.push(text("FRIENDS").size(11).color(MUTED));
         if self.friends.is_empty() {
             list = list.push(text("No friends loaded.").size(16).color(TEXT));
             list = list.push(text("This uses Discord's user-only relationships endpoint. Log in with your user token, then press Refresh.").size(12).color(MUTED));
         } else {
             for f in &self.friends {
+                let avatar = self.avatar_view(
+                    &f.name,
+                    f.avatar_url.as_deref(),
+                    34.0,
+                    Color::from_rgb(0.45, 0.55, 0.75),
+                );
+                let label = column![
+                    text(f.name.clone()).size(15).color(TEXT),
+                    text("Friend - click to open DM").size(11).color(MUTED),
+                ]
+                .spacing(1);
                 list = list.push(
-                    container(
+                    button(
                         row![
                             container(Space::with_width(10))
                                 .width(10)
@@ -2171,30 +2223,35 @@ impl AshcordApp {
                                     },
                                     ..Default::default()
                                 }),
-                            column![
-                                text(f.name.clone()).size(15).color(TEXT),
-                                text("Friend").size(11).color(MUTED),
-                            ]
-                            .spacing(2),
+                            avatar,
+                            label,
                         ]
                         .spacing(10)
                         .align_y(Alignment::Center),
                     )
-                    .padding([10, 12])
+                    .on_press(Message::OpenFriendDm(f.id.clone()))
                     .width(Length::Fill)
-                    .style(|_| container::Style {
-                        background: Some(iced::Background::Color(BG_PANEL)),
-                        border: Border {
-                            radius: 8.0.into(),
+                    .padding([8, 10])
+                    .style(|_, status| {
+                        let background = if status == button::Status::Hovered {
+                            Some(iced::Background::Color(BG_CARD))
+                        } else {
+                            Some(iced::Background::Color(BG_PANEL))
+                        };
+                        button::Style {
+                            background,
+                            border: Border {
+                                radius: 8.0.into(),
+                                ..Default::default()
+                            },
                             ..Default::default()
-                        },
-                        ..Default::default()
+                        }
                     }),
                 );
             }
         }
         list = list.push(Space::with_height(10));
-        list = list.push(text("DM conversations / opening a friend chat are next (needs private channels + Gateway).").size(11).color(MUTED));
+        list = list.push(text("Real-time messages arrive over the Gateway. Press Refresh to reload friends and DM channels.").size(11).color(MUTED));
 
         let body = scrollable(list).height(Length::Fill);
         column![header, body]
