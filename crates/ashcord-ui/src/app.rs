@@ -783,6 +783,7 @@ impl AshcordApp {
             }
             Message::SelectHome => {
                 self.home_selected = true;
+                self.selected_dm_channel = None;
                 if let Some(worker) = &self.rest {
                     let _ = worker.send(RestCommand::LoadFriends);
                     let _ = worker.send(RestCommand::LoadDmChannels);
