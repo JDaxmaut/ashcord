@@ -17,7 +17,7 @@ use iced::widget::{
     button, checkbox, column, container, pick_list, row, scrollable, slider, text, text_input,
     Space,
 };
-use iced::{Alignment, Border, Color, Element, Length, Subscription, Task};
+use iced::{Alignment, Border, Color, Element, Length, Padding, Subscription, Task};
 use std::collections::HashMap;
 use std::time::Duration;
 
@@ -1477,6 +1477,54 @@ impl AshcordApp {
     // ----- Discord-like shell -------------------------------------------------
 
     fn view_discord_shell(&self) -> Element<'_, Message> {
+        let tab = |label: &'static str, active: bool, target: Screen| {
+            button(
+                text(label)
+                    .size(12)
+                    .color(if active { Color::WHITE } else { MUTED }),
+            )
+            .on_press(Message::SwitchScreen(target))
+            .padding([6, 12])
+            .style(if active {
+                button::primary
+            } else {
+                button::secondary
+            })
+        };
+
+        let topbar = container(
+            row![
+                row![text("ASHCORD").size(11).color(ACCENT),],
+                Space::with_width(Length::Fill),
+                row![
+                    tab("Chat", true, Screen::Chat),
+                    tab("Sound", false, Screen::VoiceSettings),
+                    tab("Plugins", false, Screen::Plugins),
+                ]
+                .spacing(4),
+                Space::with_width(Length::Fill),
+                text(self.gateway_status.clone()).size(10).color(MUTED),
+                Space::with_width(8),
+                button(text("Friends").size(12).color(TEXT))
+                    .on_press(Message::SelectHome)
+                    .padding([6, 12])
+                    .style(button::secondary),
+            ]
+            .spacing(8)
+            .align_y(Alignment::Center),
+        )
+        .padding([8, 12])
+        .width(Length::Fill)
+        .style(|_| container::Style {
+            background: Some(iced::Background::Color(BG_RAIL)),
+            border: Border {
+                color: BORDER,
+                width: 1.0,
+                radius: 0.0.into(),
+            },
+            ..Default::default()
+        });
+
         let layout = row![
             self.view_server_rail(),
             self.view_channel_sidebar(),
@@ -1485,7 +1533,7 @@ impl AshcordApp {
         ]
         .spacing(0);
 
-        container(layout)
+        container(column![topbar, layout].spacing(0))
             .width(Length::Fill)
             .height(Length::Fill)
             .style(|_| container::Style {
@@ -1504,8 +1552,8 @@ impl AshcordApp {
                 TEXT
             }))
             .on_press(Message::SelectHome)
-            .width(48)
-            .height(48)
+            .width(44)
+            .height(44)
             .style(if self.home_selected {
                 button::primary
             } else {
@@ -1552,8 +1600,8 @@ impl AshcordApp {
                     .center_y(Length::Fill),
             )
             .on_press(Message::SelectGuild(i))
-            .width(48)
-            .height(48)
+            .width(44)
+            .height(44)
             .style(if selected {
                 button::primary
             } else {
@@ -1567,13 +1615,13 @@ impl AshcordApp {
         let bottom = column![
             button(text("+").size(20).color(TEXT))
                 .on_press(Message::ScanPlugins)
-                .width(48)
-                .height(48)
+                .width(44)
+                .height(44)
                 .style(button::secondary),
             button(text("?").size(18).color(TEXT))
                 .on_press(Message::SwitchScreen(Screen::Account))
-                .width(48)
-                .height(48)
+                .width(44)
+                .height(44)
                 .style(button::secondary),
         ]
         .spacing(8)
@@ -1581,7 +1629,7 @@ impl AshcordApp {
         .align_x(Alignment::Center);
 
         container(column![top, bottom].spacing(0))
-            .width(72)
+            .width(64)
             .height(Length::Fill)
             .style(|_| container::Style {
                 background: Some(iced::Background::Color(BG_RAIL)),
@@ -1711,7 +1759,7 @@ impl AshcordApp {
 
         let body = scrollable(channels_col).height(Length::Fill);
         container(column![body, user_panel].spacing(0))
-            .width(240)
+            .width(232)
             .height(Length::Fill)
             .style(|_| container::Style {
                 background: Some(iced::Background::Color(BG_SIDEBAR)),
@@ -1814,7 +1862,7 @@ impl AshcordApp {
         });
 
         container(column![scrollable(col).height(Length::Fill), user_panel].spacing(0))
-            .width(240)
+            .width(232)
             .height(Length::Fill)
             .style(|_| container::Style {
                 background: Some(iced::Background::Color(BG_SIDEBAR)),
@@ -1850,32 +1898,24 @@ impl AshcordApp {
 
         let header = container(
             row![
-                column![
-                    row![
-                        text(title_prefix).size(20).color(MUTED),
-                        text(ch_name.clone()).size(18).color(TEXT),
-                    ]
-                    .spacing(4)
-                    .align_y(Alignment::Center),
-                    text(subtitle).size(11).color(MUTED),
-                    text(self.gateway_status.clone()).size(10).color(MUTED),
-                ]
-                .spacing(2),
+                text(title_prefix).size(16).color(MUTED),
+                text(ch_name.clone()).size(15).color(TEXT),
+                text(subtitle).size(11).color(MUTED),
                 Space::with_width(Length::Fill),
+                text(self.discord_status.clone()).size(10).color(MUTED),
                 button(text("Refresh").size(12).color(TEXT))
                     .on_press(Message::RefreshDiscord)
-                    .padding([6, 10])
+                    .padding([5, 10])
                     .style(button::secondary),
                 button(text("Voice/NS").size(12).color(TEXT))
                     .on_press(Message::SwitchScreen(Screen::VoiceSettings))
-                    .padding([6, 10])
+                    .padding([5, 10])
                     .style(button::secondary),
-                Space::with_width(8),
-                text(self.discord_status.clone()).size(11).color(MUTED),
             ]
+            .spacing(8)
             .align_y(Alignment::Center),
         )
-        .padding([10, 16])
+        .padding([8, 16])
         .width(Length::Fill)
         .style(|_| container::Style {
             background: Some(iced::Background::Color(BG_HEADER)),
@@ -1887,7 +1927,7 @@ impl AshcordApp {
             ..Default::default()
         });
 
-        let mut msgs = column![].spacing(12).padding(16);
+        let mut msgs = column![].spacing(14).padding(20);
         for m in &self.chat {
             let avatar = self.avatar_view(&m.author, m.author_avatar_url.as_deref(), 36.0, m.color);
 
@@ -1966,18 +2006,27 @@ impl AshcordApp {
                 .style(button::primary),
         );
 
-        let composer = container(composer_row)
-            .padding(16)
-            .width(Length::Fill)
-            .style(|_| container::Style {
-                background: Some(iced::Background::Color(BG_HEADER)),
-                border: Border {
-                    color: BG_RAIL,
-                    width: 1.0,
-                    radius: 0.0.into(),
-                },
-                ..Default::default()
-            });
+        let composer = container(
+            container(composer_row)
+                .padding([4, 6])
+                .width(Length::Fill)
+                .style(|_| container::Style {
+                    background: Some(iced::Background::Color(BG_RAIL)),
+                    border: Border {
+                        color: BORDER,
+                        width: 1.0,
+                        radius: 8.0.into(),
+                    },
+                    ..Default::default()
+                }),
+        )
+        .padding(Padding {
+            top: 0.0,
+            right: 20.0,
+            bottom: 14.0,
+            left: 20.0,
+        })
+        .width(Length::Fill);
 
         container(column![header, msg_list, composer].spacing(0))
             .width(Length::FillPortion(5))

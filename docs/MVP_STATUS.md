@@ -13,8 +13,11 @@ workspace with strict layers:
 
 ### What the UI currently has (mock data, step A)
 
-- Discord-style layout: server rail, channel sidebar, chat header/feed/composer,
-  member list, bottom user panel (mute/deafen/settings).
+- Discord-style layout ported from `ref.html`: top app bar (ASHCORD logo, Chat /
+  Sound / Plugins tabs, Gateway status, Friends), 64px server rail, 232px
+  channel sidebar, compact chat header, rounded composer, 20px feed padding,
+  `ref.html` neutral-dark palette with amber accent, member list and bottom user
+  panel (mute/deafen/settings).
 - Mock guilds/channels/messages used only to exercise layout; sending a draft
   appends a local message.
 - Voice/Noise settings: RNNoise on/off, strength, gate threshold, VAD threshold,
