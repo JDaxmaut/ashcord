@@ -1,8 +1,8 @@
 //! Native Discord-like desktop UI (iced).
 //!
-//! Step A: Discord-style shell with mock data (server rail, channel sidebar,
-//! chat feed, member list, user panel) plus working settings screens for
-//! voice/noise suppression, appearance/themes, plugins, and account/token.
+//! Step A: Discord-style shell with real Discord data (server rail, channel
+//! sidebar, chat feed, member list, user panel) plus working settings screens
+//! for voice/noise suppression, appearance/themes, plugins, and account/token.
 //!
 //! Step B (in progress): real Discord text via REST; Gateway real-time is next.
 
@@ -54,7 +54,7 @@ pub struct AshcordApp {
 
     themes_mtime: Option<std::time::SystemTime>,
 
-    // Mock Discord state (step A).
+    // Live Discord state (servers, channels, messages, members, friends).
     guilds: Vec<Guild>,
     selected_guild: usize,
     selected_channel: usize,
