@@ -262,23 +262,7 @@ impl DiscordRest {
             .json(body)
             .send()
             .map_err(|e| format!("POST {path} failed: {e}"))?;
-        let status = resp.status();
-        if status.is_success() {
-            return Ok(());
-        }
-        if status == reqwest::StatusCode::TOO_MANY_REQUESTS {
-            return Err(format!("Rate limited on {path}; try again in a moment."));
-        }
-        let text = resp.text().unwrap_or_default();
-        let msg = serde_json::from_str::<serde_json::Value>(&text)
-            .ok()
-            .and_then(|v| {
-                v.get("message")
-                    .and_then(|m| m.as_str())
-                    .map(|s| s.to_string())
-            })
-            .unwrap_or_else(|| text.chars().take(200).collect());
-        Err(format!("Discord API {status} on {path}: {msg}"))
+        empty_response(resp, path)
     }
 
     pub fn guilds(&self) -> Result<Vec<DiscordGuild>, String> {
@@ -355,6 +339,41 @@ impl DiscordRest {
         self.get_json("/users/@me/relationships")
     }
 
+    /// Accept an incoming friend request (PUT with empty body).
+    pub fn accept_friend_request(&self, user_id: &str) -> Result<(), String> {
+        self.put_empty(&format!("/users/@me/relationships/{user_id}"))
+    }
+
+    /// Remove a friend, cancel an outgoing request, or unblock a user.
+    pub fn remove_relationship(&self, user_id: &str) -> Result<(), String> {
+        self.delete_empty(&format!("/users/@me/relationships/{user_id}"))
+    }
+
+    fn put_empty(&self, path: &str) -> Result<(), String> {
+        let url = format!("{API_BASE}{path}");
+        let resp = self
+            .client
+            .put(&url)
+            .header(reqwest::header::AUTHORIZATION, &self.token)
+            .header(reqwest::header::ACCEPT, "application/json")
+            .header(reqwest::header::CONTENT_LENGTH, "0")
+            .send()
+            .map_err(|e| format!("PUT {path} failed: {e}"))?;
+        empty_response(resp, path)
+    }
+
+    fn delete_empty(&self, path: &str) -> Result<(), String> {
+        let url = format!("{API_BASE}{path}");
+        let resp = self
+            .client
+            .delete(&url)
+            .header(reqwest::header::AUTHORIZATION, &self.token)
+            .header(reqwest::header::ACCEPT, "application/json")
+            .send()
+            .map_err(|e| format!("DELETE {path} failed: {e}"))?;
+        empty_response(resp, path)
+    }
+
     pub fn create_dm(&self, recipient_id: &str) -> Result<DiscordChannel, String> {
         let body = serde_json::json!({ "recipient_id": recipient_id });
         self.post_json("/users/@me/channels", &body)
@@ -422,6 +441,27 @@ fn parse_response<T: DeserializeOwned>(
         .map_err(|e| format!("Decode failed for {path}: {e}"))
 }
 
+/// Success check for endpoints that answer with an empty body (2xx/204).
+fn empty_response(resp: reqwest::blocking::Response, path: &str) -> Result<(), String> {
+    let status = resp.status();
+    if status.is_success() {
+        return Ok(());
+    }
+    if status == reqwest::StatusCode::TOO_MANY_REQUESTS {
+        return Err(format!("Rate limited on {path}; try again in a moment."));
+    }
+    let body = resp.text().unwrap_or_default();
+    let msg = serde_json::from_str::<serde_json::Value>(&body)
+        .ok()
+        .and_then(|v| {
+            v.get("message")
+                .and_then(|m| m.as_str())
+                .map(|s| s.to_string())
+        })
+        .unwrap_or_else(|| body.chars().take(200).collect());
+    Err(format!("Discord API {status} on {path}: {msg}"))
+}
+
 #[derive(Debug, Clone)]
 pub enum RestCommand {
     LoadGuilds,
@@ -454,6 +494,12 @@ pub enum RestCommand {
     SendFriendRequest {
         username: String,
     },
+    AcceptFriend {
+        user_id: String,
+    },
+    RemoveRelationship {
+        user_id: String,
+    },
 }
 
 #[derive(Debug, Clone)]
@@ -480,6 +526,8 @@ pub enum RestEvent {
     DmChannels(Vec<DiscordChannel>),
     DmOpened(DiscordChannel),
     FriendRequestSent(String),
+    /// A relationship was accepted/removed; the UI should reload friends.
+    RelationshipsChanged,
     Error(String),
 }
 
@@ -553,6 +601,18 @@ impl RestWorker {
                         RestCommand::SendFriendRequest { username } => {
                             match rest.send_friend_request(&username) {
                                 Ok(()) => RestEvent::FriendRequestSent(username),
+                                Err(e) => RestEvent::Error(e),
+                            }
+                        }
+                        RestCommand::AcceptFriend { user_id } => {
+                            match rest.accept_friend_request(&user_id) {
+                                Ok(()) => RestEvent::RelationshipsChanged,
+                                Err(e) => RestEvent::Error(e),
+                            }
+                        }
+                        RestCommand::RemoveRelationship { user_id } => {
+                            match rest.remove_relationship(&user_id) {
+                                Ok(()) => RestEvent::RelationshipsChanged,
                                 Err(e) => RestEvent::Error(e),
                             }
                         }

@@ -14,8 +14,10 @@ pub const SAMPLE_RATE: u32 = 48_000;
 pub struct NoiseSuppressor {
     state: Box<nnnoiseless::DenoiseState<'static>>,
     config: NoiseSuppressionConfig,
-    /// leftover samples when caller feeds non-480 chunks
+    /// leftover input samples when the caller feeds non-480 chunks
     pending: Vec<f32>,
+    /// processed samples waiting to be handed back to keep 1:1 timing
+    ready: Vec<f32>,
 }
 
 impl std::fmt::Debug for NoiseSuppressor {
@@ -33,6 +35,7 @@ impl NoiseSuppressor {
             state: nnnoiseless::DenoiseState::new(),
             config: config.clamped(),
             pending: Vec::with_capacity(FRAME_SIZE),
+            ready: Vec::with_capacity(FRAME_SIZE),
         }
     }
 
@@ -47,39 +50,38 @@ impl NoiseSuppressor {
     pub fn reset(&mut self) {
         self.state = nnnoiseless::DenoiseState::new();
         self.pending.clear();
+        self.ready.clear();
     }
 
-    /// Process arbitrary-length mono input. Returns processed samples and the last frame level.
+    /// Process arbitrary-length mono input.
+    ///
+    /// Returns exactly `input.len()` samples so a realtime callback never sees a
+    /// shorter buffer (which would starve playback and sound like crackling).
+    /// Samples are delayed by at most one 10 ms frame while the denoiser fills.
     pub fn process(&mut self, input: &[f32]) -> (Vec<f32>, AudioLevel) {
-        let mut out = Vec::with_capacity(input.len());
-        let mut last_level = AudioLevel::default();
-
         self.pending.extend_from_slice(input);
-        let mut offset = 0;
-        while self.pending.len().saturating_sub(offset) >= FRAME_SIZE {
-            let start = offset;
-            let end = offset + FRAME_SIZE;
-            let mut frame_out = [0.0f32; FRAME_SIZE];
-            // Copy frame to avoid borrowing self.pending while calling &mut self.
+        let mut last_vad: Option<f32> = None;
+
+        while self.pending.len() >= FRAME_SIZE {
             let mut frame = [0.0f32; FRAME_SIZE];
-            frame.copy_from_slice(&self.pending[start..end]);
+            frame.copy_from_slice(&self.pending[..FRAME_SIZE]);
+            self.pending.drain(0..FRAME_SIZE);
+            let mut frame_out = [0.0f32; FRAME_SIZE];
             let level = self.process_frame(&frame, &mut frame_out);
-            out.extend_from_slice(&frame_out);
-            last_level = level;
-            offset += FRAME_SIZE;
-        }
-        if offset > 0 {
-            self.pending.drain(0..offset);
+            self.ready.extend_from_slice(&frame_out);
+            last_vad = Some(level.vad_probability);
         }
 
-        // If we didn't produce any full frame yet, pass through/gate for responsiveness in tests.
-        if out.is_empty() {
-            let mut tmp = input.to_vec();
-            last_level = self.process_partial(&mut tmp);
-            return (tmp, last_level);
-        }
+        let mut out = Vec::with_capacity(input.len());
+        let take = input.len().min(self.ready.len());
+        out.extend(self.ready.drain(0..take));
+        out.resize(input.len(), 0.0);
 
-        (out, last_level)
+        let mut level = meter(input, self.config.gate_dbfs);
+        if let Some(vad) = last_vad {
+            level.vad_probability = vad;
+        }
+        (out, level)
     }
 
     /// Process exactly one RNNoise frame (480 samples).
@@ -139,26 +141,22 @@ impl NoiseSuppressor {
             gate_open: true,
         }
     }
+}
 
-    fn process_partial(&self, samples: &mut [f32]) -> AudioLevel {
-        let rms = rms_dbfs(samples);
-        let peak = peak_dbfs(samples);
-        let gate_open = rms >= self.config.gate_dbfs;
-        if !gate_open {
-            for s in samples.iter_mut() {
-                *s = 0.0;
-            }
-        }
-        AudioLevel {
-            rms_dbfs: rms,
-            peak_dbfs: peak,
-            vad_probability: if gate_open {
-                estimate_vad(samples)
-            } else {
-                0.0
-            },
-            gate_open,
-        }
+/// Level/gate measurement without denoising.
+fn meter(samples: &[f32], gate_dbfs: f32) -> AudioLevel {
+    let rms = rms_dbfs(samples);
+    let peak = peak_dbfs(samples);
+    let gate_open = rms >= gate_dbfs;
+    AudioLevel {
+        rms_dbfs: rms,
+        peak_dbfs: peak,
+        vad_probability: if gate_open {
+            estimate_vad(samples)
+        } else {
+            0.0
+        },
+        gate_open,
     }
 }
 
@@ -262,7 +260,21 @@ mod tests {
         let mut ns = NoiseSuppressor::new(NoiseSuppressionConfig::default());
         let input = sine(1000, 220.0, 0.1);
         let (out, level) = ns.process(&input);
-        assert_eq!(out.len(), 960); // 2 full frames
+        assert_eq!(out.len(), input.len());
         assert!(level.rms_dbfs > -90.0);
+    }
+
+    #[test]
+    fn process_keeps_exact_length_across_odd_callbacks() {
+        // Realtime callbacks are not multiples of the 480-sample frame (e.g. 441
+        // at 44.1 kHz). Every call must return exactly the requested length so
+        // playback never underruns and the stream stays continuous.
+        let mut ns = NoiseSuppressor::new(NoiseSuppressionConfig::default());
+        for chunk in [441usize, 441, 480, 882, 128, 1024] {
+            let input = sine(chunk, 220.0, 0.1);
+            let (out, _) = ns.process(&input);
+            assert_eq!(out.len(), chunk);
+            assert!(out.iter().all(|s| s.is_finite() && s.abs() <= 1.2));
+        }
     }
 }

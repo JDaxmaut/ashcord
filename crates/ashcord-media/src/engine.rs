@@ -1,6 +1,6 @@
 use crate::{AudioLevel, Error, MediaCommand, MediaEvent, NoiseSuppressionConfig, Result};
 use crossbeam_channel::{Receiver, Sender};
-use ringbuf::traits::{Consumer, Producer, Split};
+use ringbuf::traits::{Consumer, Observer, Producer, Split};
 use std::sync::{
     atomic::{AtomicBool, Ordering},
     Arc,
@@ -258,7 +258,7 @@ fn start_input(
     let mut mono_buf: Vec<f32> = Vec::with_capacity(4096);
 
     // Optional local loopback playback: output stream stays on this thread, producer moves into input callback.
-    let (loopback_producer, output_stream) = match make_loopback_output(output_name) {
+    let (loopback_producer, output_stream) = match make_loopback_output(output_name, sample_rate) {
         Ok((p, s)) => (Some(Arc::new(parking_lot::Mutex::new(p))), Some(s)),
         Err(_) => (None, None),
     };
@@ -293,8 +293,13 @@ fn start_input(
                 if mic_test_enabled {
                     if let Some(prod) = loopback_for_cb.as_ref() {
                         let mut p = prod.lock();
-                        for &s in processed.iter().take(4800) {
-                            let _ = p.try_push(s.clamp(-1.0, 1.0));
+                        // Loopback uses the raw capture so it stays sample-exact.
+                        // The denoised buffer is meant for transmission; running it
+                        // through the monitor path adds frame-boundary gaps.
+                        for &s in mono_buf.iter() {
+                            if p.try_push(s.clamp(-1.0, 1.0)).is_err() {
+                                break;
+                            }
                         }
                     }
                     if !processed.is_empty() {
@@ -363,24 +368,56 @@ fn pick_output_device(host: &cpal::Host, name: Option<&str>) -> Result<cpal::Dev
 
 fn make_loopback_output(
     output_name: Option<&str>,
+    input_rate: u32,
 ) -> Result<(ringbuf::HeapProd<f32>, cpal::Stream)> {
     use cpal::traits::{DeviceTrait, StreamTrait};
 
     let host = cpal::default_host();
     let device = pick_output_device(&host, output_name)?;
-    let config = device
-        .default_output_config()
-        .map_err(|e| Error::Config(e.to_string()))?;
-    let channels = config.channels() as usize;
-    let stream_config: cpal::StreamConfig = config.into();
-    let rb = ringbuf::HeapRb::<f32>::new(48_000);
+    let stream_config = pick_output_config(&device, input_rate)?;
+    let out_rate = stream_config.sample_rate.0.max(1);
+    let channels = stream_config.channels as usize;
+    // Input samples per output sample; 1.0 when both devices share a rate.
+    let step = input_rate as f64 / out_rate as f64;
+
+    // Two seconds of headroom absorbs scheduling jitter between the capture and
+    // playback callbacks.
+    let rb = ringbuf::HeapRb::<f32>::new((input_rate as usize).saturating_mul(2).max(4800));
     let (producer, mut consumer) = rb.split();
+    // Do not start playing until ~20 ms are queued, otherwise the first
+    // callbacks underrun and produce a burst of clicks.
+    let prebuffer = (input_rate as usize / 50).max(64);
+
+    let mut primed = false;
+    let mut pos = 0.0f64;
+    let mut cur = 0.0f32;
+    let mut next = 0.0f32;
+
     let stream = device
         .build_output_stream(
             &stream_config,
             move |data: &mut [f32], _| {
+                if consumer.occupied_len() < prebuffer {
+                    for s in data.iter_mut() {
+                        *s = 0.0;
+                    }
+                    primed = false;
+                    return;
+                }
+                if !primed {
+                    cur = consumer.try_pop().unwrap_or(0.0);
+                    next = consumer.try_pop().unwrap_or(0.0);
+                    pos = 0.0;
+                    primed = true;
+                }
                 for frame in data.chunks_mut(channels) {
-                    let sample = consumer.try_pop().unwrap_or(0.0);
+                    let sample = cur + (next - cur) * pos as f32;
+                    pos += step;
+                    while pos >= 1.0 {
+                        cur = next;
+                        next = consumer.try_pop().unwrap_or(0.0);
+                        pos -= 1.0;
+                    }
                     for s in frame.iter_mut() {
                         *s = sample;
                     }
@@ -392,6 +429,33 @@ fn make_loopback_output(
         .map_err(|e| Error::Stream(e.to_string()))?;
     stream.play().map_err(|e| Error::Stream(e.to_string()))?;
     Ok((producer, stream))
+}
+
+/// Pick an f32 output config that runs at the capture sample rate when the
+/// device supports it. Mismatched rates pitch-shift the monitor signal and make
+/// the ring buffer drift.
+fn pick_output_config(device: &cpal::Device, rate: u32) -> Result<cpal::StreamConfig> {
+    use cpal::traits::DeviceTrait;
+
+    if let Ok(configs) = device.supported_output_configs() {
+        for range in configs {
+            if range.sample_format() == cpal::SampleFormat::F32
+                && range.min_sample_rate().0 <= rate
+                && rate <= range.max_sample_rate().0
+            {
+                return Ok(range.with_sample_rate(cpal::SampleRate(rate)).config());
+            }
+        }
+    }
+    let default = device
+        .default_output_config()
+        .map_err(|e| Error::Config(e.to_string()))?;
+    if default.sample_format() != cpal::SampleFormat::F32 {
+        return Err(Error::Config(
+            "output device has no f32 configuration for mic test".into(),
+        ));
+    }
+    Ok(default.config())
 }
 
 #[cfg(test)]

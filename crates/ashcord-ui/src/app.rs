@@ -87,6 +87,27 @@ fn accent_style() -> impl Fn(&iced::Theme, button::Status) -> button::Style {
     }
 }
 
+/// Outlined neutral button used for secondary call actions.
+fn outline_style() -> impl Fn(&iced::Theme, button::Status) -> button::Style {
+    move |_theme, status| {
+        let hovered = matches!(status, button::Status::Hovered);
+        button::Style {
+            background: Some(iced::Background::Color(if hovered {
+                alpha(TEXT, 0.08)
+            } else {
+                BG_CARD
+            })),
+            text_color: TEXT,
+            border: Border {
+                color: BORDER,
+                width: 1.0,
+                radius: 8.0.into(),
+            },
+            ..Default::default()
+        }
+    }
+}
+
 /// Square, subtle icon button used in headers and the server rail.
 fn square_style(active: bool) -> impl Fn(&iced::Theme, button::Status) -> button::Style {
     move |_theme, status| {
@@ -213,6 +234,8 @@ pub struct AshcordApp {
     active_voice_channel: Option<String>,
     call: Option<CallState>,
     screen_sharing: bool,
+    camera_on: bool,
+    voice_states: HashMap<String, VoiceParticipant>,
 }
 
 #[derive(Debug, Clone)]
@@ -222,6 +245,16 @@ struct CallState {
     channel_id: String,
     started: std::time::Instant,
     is_dm: bool,
+}
+
+#[derive(Debug, Clone)]
+struct VoiceParticipant {
+    id: String,
+    name: String,
+    channel_id: String,
+    self_mute: bool,
+    self_deaf: bool,
+    self_stream: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -324,9 +357,15 @@ pub enum Message {
     FriendSearchChanged(String),
     FriendQueryChanged(String),
     SendFriendRequest,
+    AcceptFriend(String),
+    RemoveRelationship(String),
     StartDmCall(String),
     EndCall,
     ToggleScreenShare,
+    ToggleCamera,
+    ToggleSoundboard,
+    InviteToVoice,
+    ChooseActivity,
     DraftChanged(String),
     SendDraft,
     AttachFile,
@@ -482,6 +521,8 @@ impl AshcordApp {
             active_voice_channel: None,
             call: None,
             screen_sharing: false,
+            camera_on: false,
+            voice_states: HashMap::new(),
         };
         // Fix image channel pair.
         let (img_tx, img_rx) = std::sync::mpsc::channel();
@@ -840,6 +881,30 @@ impl AshcordApp {
                     self.friends_status = "Not connected to Discord REST.".to_string();
                 }
             }
+            Message::AcceptFriend(user_id) => {
+                if let Some(worker) = &self.rest {
+                    match worker.send(RestCommand::AcceptFriend { user_id }) {
+                        Ok(()) => {
+                            self.friends_status = "Accepting friend request...".to_string();
+                        }
+                        Err(e) => self.friends_status = e,
+                    }
+                } else {
+                    self.friends_status = "Not connected to Discord REST.".to_string();
+                }
+            }
+            Message::RemoveRelationship(user_id) => {
+                if let Some(worker) = &self.rest {
+                    match worker.send(RestCommand::RemoveRelationship { user_id }) {
+                        Ok(()) => {
+                            self.friends_status = "Updating relationship...".to_string();
+                        }
+                        Err(e) => self.friends_status = e,
+                    }
+                } else {
+                    self.friends_status = "Not connected to Discord REST.".to_string();
+                }
+            }
             Message::EndCall => self.leave_call(),
             Message::ToggleScreenShare => {
                 self.screen_sharing = !self.screen_sharing;
@@ -848,6 +913,23 @@ impl AshcordApp {
                 } else {
                     "Screen share stopped".to_string()
                 };
+            }
+            Message::ToggleCamera => {
+                self.camera_on = !self.camera_on;
+                self.audio_status = if self.camera_on {
+                    "Camera on (capture transport pending)".to_string()
+                } else {
+                    "Camera off".to_string()
+                };
+            }
+            Message::ToggleSoundboard => {
+                self.audio_status = "Soundboard is not available yet.".to_string();
+            }
+            Message::InviteToVoice => {
+                self.audio_status = "Share the channel with friends to invite them.".to_string();
+            }
+            Message::ChooseActivity => {
+                self.audio_status = "Activities are not available yet.".to_string();
             }
             Message::DraftChanged(s) => self.draft = s,
             Message::SendDraft => {
@@ -908,7 +990,10 @@ impl AshcordApp {
                     self.restart_rest();
                 }
             }
-            Message::ToggleMicMute => self.mic_muted = !self.mic_muted,
+            Message::ToggleMicMute => {
+                self.mic_muted = !self.mic_muted;
+                self.sync_voice_state();
+            }
             Message::ToggleMembers => {
                 self.show_members = !self.show_members;
             }
@@ -917,6 +1002,7 @@ impl AshcordApp {
                 if self.deafened {
                     self.mic_muted = true;
                 }
+                self.sync_voice_state();
             }
         }
         Task::none()
@@ -1055,6 +1141,7 @@ impl AshcordApp {
     ) {
         self.active_voice_channel = Some(channel_id.clone());
         self.screen_sharing = false;
+        self.camera_on = false;
         self.call = Some(CallState {
             title,
             guild_id: guild_id.clone(),
@@ -1063,16 +1150,24 @@ impl AshcordApp {
             is_dm,
         });
         if let Some(gw) = &self.gateway {
-            let _ = gw.send(GatewayCommand::JoinVoice {
-                guild_id,
-                channel_id,
-                self_mute: self.mic_muted,
-                self_deaf: self.deafened,
-            });
+            if is_dm {
+                // DMs are not guild voice channels: use CALL_CONNECT (op 13).
+                let _ = gw.send(GatewayCommand::CallConnect {
+                    channel_id: Some(channel_id.clone()),
+                });
+            } else {
+                let _ = gw.send(GatewayCommand::JoinVoice {
+                    guild_id,
+                    channel_id,
+                    self_mute: self.mic_muted,
+                    self_deaf: self.deafened,
+                });
+            }
         }
+        // Capture mic for metering/voice activity, but never loop it back to the
+        // speakers: hearing yourself in a call is wrong and causes distortion.
+        let _ = self.audio.send(MediaCommand::SetMicTest(false));
         if let Err(e) = self.audio.send(MediaCommand::StartInput) {
-            self.last_error = Some(e.to_string());
-        } else if let Err(e) = self.audio.send(MediaCommand::SetMicTest(true)) {
             self.last_error = Some(e.to_string());
         } else {
             self.audio_status = "Call: mic capture active".to_string();
@@ -1082,14 +1177,19 @@ impl AshcordApp {
     fn leave_call(&mut self) {
         if let Some(call) = self.call.take() {
             if let Some(gw) = &self.gateway {
-                let _ = gw.send(GatewayCommand::LeaveVoice {
-                    guild_id: call.guild_id,
-                });
+                if call.is_dm {
+                    let _ = gw.send(GatewayCommand::CallConnect { channel_id: None });
+                } else {
+                    let _ = gw.send(GatewayCommand::LeaveVoice {
+                        guild_id: call.guild_id,
+                    });
+                }
             }
             self.rest_status = format!("Left call: {}", call.title);
         }
         self.active_voice_channel = None;
         self.screen_sharing = false;
+        self.camera_on = false;
         let _ = self.audio.send(MediaCommand::SetMicTest(false));
         let _ = self.audio.send(MediaCommand::StopInput);
         self.audio_status = "Call ended.".to_string();
@@ -1110,6 +1210,24 @@ impl AshcordApp {
         self.rest_status = "Starting direct call...".to_string();
     }
 
+    /// Push the current mute/deafen flags to Discord so other clients see them.
+    fn sync_voice_state(&self) {
+        let Some(call) = &self.call else {
+            return;
+        };
+        if call.is_dm {
+            return;
+        }
+        if let Some(gw) = &self.gateway {
+            let _ = gw.send(GatewayCommand::JoinVoice {
+                guild_id: call.guild_id.clone(),
+                channel_id: call.channel_id.clone(),
+                self_mute: self.mic_muted,
+                self_deaf: self.deafened,
+            });
+        }
+    }
+
     fn load_channels(&self, guild_id: &str) {
         if let Some(worker) = &self.rest {
             let _ = worker.send(RestCommand::LoadChannels {
@@ -1122,15 +1240,22 @@ impl AshcordApp {
         if let Some(cached) = self.member_cache.get(guild_id) {
             self.members = cached.clone();
         }
-        self.members_status = "Loading members and roles...".to_string();
-        if let Some(worker) = &self.rest {
-            let _ = worker.send(RestCommand::LoadMembers {
-                guild_id: guild_id.to_string(),
-            });
-            let _ = worker.send(RestCommand::LoadRoles {
-                guild_id: guild_id.to_string(),
-            });
+        // User tokens cannot use the bot REST member endpoint (403). Ask the
+        // gateway for a member chunk (op 8) instead.
+        self.members_status = "Loading members from gateway...".to_string();
+        if let Some(gw) = &self.gateway {
+            if gw
+                .send(GatewayCommand::RequestGuildMembers {
+                    guild_id: guild_id.to_string(),
+                    query: String::new(),
+                    limit: 0,
+                })
+                .is_ok()
+            {
+                return;
+            }
         }
+        self.members_status = "Member list unavailable until the gateway is connected.".to_string();
     }
 
     fn request_messages(&self, channel_id: &str) {
@@ -1258,16 +1383,47 @@ impl AshcordApp {
                 guild_id,
                 channel_id,
                 user_id,
+                name,
+                self_mute,
+                self_deaf,
+                self_stream,
             } => {
-                // If we joined/left, keep local indicator roughly in sync.
-                if let (Some(me), Some(uid)) = (self.current_user_id.as_deref(), user_id.as_deref())
-                {
-                    if me == uid {
-                        if let Some(gid) = guild_id {
-                            let selected_guild_id =
-                                self.guilds.get(self.selected_guild).map(|g| g.id.as_str());
-                            if selected_guild_id == Some(gid.as_str()) {
-                                self.active_voice_channel = channel_id;
+                if let Some(uid) = user_id.clone() {
+                    let is_me = self.current_user_id.as_deref() == Some(uid.as_str());
+                    match channel_id.clone() {
+                        Some(channel) => {
+                            let display = if is_me {
+                                "You".to_string()
+                            } else {
+                                name.clone()
+                                    .map(|n| clean_name(&n))
+                                    .unwrap_or_else(|| "User".to_string())
+                            };
+                            self.voice_states.insert(
+                                uid.clone(),
+                                VoiceParticipant {
+                                    id: uid.clone(),
+                                    name: display,
+                                    channel_id: channel.clone(),
+                                    self_mute,
+                                    self_deaf,
+                                    self_stream,
+                                },
+                            );
+                            if is_me {
+                                if let Some(gid) = guild_id.as_deref() {
+                                    let selected_guild_id =
+                                        self.guilds.get(self.selected_guild).map(|g| g.id.as_str());
+                                    if selected_guild_id == Some(gid) {
+                                        self.active_voice_channel = Some(channel);
+                                    }
+                                }
+                            }
+                        }
+                        None => {
+                            self.voice_states.remove(&uid);
+                            if is_me {
+                                self.active_voice_channel = None;
                             }
                         }
                     }
@@ -1341,6 +1497,42 @@ impl AshcordApp {
                 let selected_id = self.guilds.get(self.selected_guild).map(|g| g.id.clone());
                 if selected_id.as_deref() == Some(guild_id.as_str()) {
                     self.members = ui_members;
+                    self.members_status = format!("{count} member(s) from gateway");
+                }
+            }
+            GatewayEvent::MemberChunk { guild_id, members } => {
+                let incoming: Vec<Member> = members
+                    .into_iter()
+                    .map(|m| {
+                        let name = clean_name(&m.display_name());
+                        let color = user_color(&m.id());
+                        Member {
+                            id: m.id(),
+                            name,
+                            status: "unknown".to_string(),
+                            role_ids: m.roles.clone(),
+                            color,
+                            avatar_url: m.user.as_ref().and_then(|u| u.avatar_url()),
+                        }
+                    })
+                    .collect();
+                let mut merged = self
+                    .member_cache
+                    .get(&guild_id)
+                    .cloned()
+                    .unwrap_or_default();
+                for m in incoming {
+                    if let Some(existing) = merged.iter_mut().find(|e| e.id == m.id) {
+                        *existing = m;
+                    } else {
+                        merged.push(m);
+                    }
+                }
+                let count = merged.len();
+                self.member_cache.insert(guild_id.clone(), merged.clone());
+                let selected_id = self.guilds.get(self.selected_guild).map(|g| g.id.clone());
+                if selected_id.as_deref() == Some(guild_id.as_str()) {
+                    self.members = merged;
                     self.members_status = format!("{count} member(s) from gateway");
                 }
             }
@@ -1480,6 +1672,12 @@ impl AshcordApp {
             RestEvent::FriendRequestSent(username) => {
                 self.friends_status = format!("Friend request sent to {username}.");
                 self.friend_query.clear();
+            }
+            RestEvent::RelationshipsChanged => {
+                self.friends_status = "Relationship updated.".to_string();
+                if let Some(worker) = &self.rest {
+                    let _ = worker.send(RestCommand::LoadFriends);
+                }
             }
             RestEvent::DmChannels(channels) => {
                 self.dm_channels = channels
@@ -1759,6 +1957,113 @@ impl AshcordApp {
         .into()
     }
 
+    /// Resolve an avatar for any known user (guild member or friend).
+    fn avatar_url_for(&self, user_id: &str) -> Option<String> {
+        self.members
+            .iter()
+            .find(|m| m.id == user_id)
+            .and_then(|m| m.avatar_url.clone())
+            .or_else(|| {
+                self.friends
+                    .iter()
+                    .find(|f| f.id == user_id)
+                    .and_then(|f| f.avatar_url.clone())
+            })
+    }
+
+    fn self_member(&self) -> Option<&Member> {
+        self.current_user_id
+            .as_ref()
+            .and_then(|id| self.members.iter().find(|m| &m.id == id))
+    }
+
+    fn self_name(&self) -> String {
+        self.self_member()
+            .map(|m| m.name.clone())
+            .unwrap_or_else(|| "You".to_string())
+    }
+
+    fn user_panel(&self) -> Element<'_, Message> {
+        let name = self.self_name();
+        let avatar_url = self.self_member().and_then(|m| m.avatar_url.clone());
+        let status = self
+            .current_user_id
+            .as_ref()
+            .and_then(|id| self.presence.get(id))
+            .map(|s| s.as_str())
+            .unwrap_or("online");
+        let speaking = self.speaking();
+        let avatar = self.avatar_view(&name, avatar_url.as_deref(), 32.0, ACCENT);
+        let avatar = container(avatar)
+            .padding(2)
+            .style(move |_| container::Style {
+                border: Border {
+                    color: if speaking { GREEN } else { Color::TRANSPARENT },
+                    width: 2.0,
+                    radius: 20.0.into(),
+                },
+                ..Default::default()
+            });
+        let state = if self.mic_muted {
+            ("Muted".to_string(), MUTED)
+        } else if speaking {
+            ("Speaking".to_string(), GREEN)
+        } else {
+            (friend_status_label(status).to_string(), MUTED)
+        };
+
+        let mut col = column![].spacing(6);
+        if let Some(card) = self.connected_card() {
+            col = col.push(card);
+        }
+        col = col.push(
+            row![
+                avatar,
+                column![
+                    text(name).size(13).color(TEXT),
+                    text(state.0).size(11).color(state.1),
+                ]
+                .spacing(1)
+                .width(Length::Fill),
+                icon_button(
+                    if self.mic_muted { "mic_off" } else { "mic" },
+                    if self.mic_muted { RED } else { MUTED },
+                    15.0,
+                    Message::ToggleMicMute,
+                    self.mic_muted,
+                ),
+                icon_button(
+                    if self.deafened {
+                        "headphone_off"
+                    } else {
+                        "headphones"
+                    },
+                    if self.deafened { RED } else { MUTED },
+                    15.0,
+                    Message::ToggleDeafen,
+                    self.deafened,
+                ),
+                icon_button(
+                    "settings",
+                    MUTED,
+                    15.0,
+                    Message::SwitchScreen(Screen::VoiceSettings),
+                    false,
+                ),
+            ]
+            .spacing(4)
+            .align_y(Alignment::Center),
+        );
+        container(col)
+            .padding(8)
+            .width(Length::Fill)
+            .style(|_| container::Style {
+                background: Some(iced::Background::Color(BG_PANEL)),
+                ..Default::default()
+            })
+            .into()
+    }
+
     fn channels_for_guild(&self) -> Vec<Channel> {
         if self.real_mode {
             return self
@@ -1996,44 +2301,69 @@ impl AshcordApp {
             .into()
     }
 
+    /// True when local mic input is above the speaking threshold.
+    fn speaking(&self) -> bool {
+        !self.mic_muted && !self.deafened && (self.level.gate_open || self.level.rms_dbfs > -45.0)
+    }
+
+    /// 0..1 meter from the current input level.
+    fn level_pct(&self) -> f32 {
+        if self.mic_muted || self.deafened {
+            return 0.0;
+        }
+        ((self.level.rms_dbfs + 60.0) / 60.0).clamp(0.0, 1.0)
+    }
+
     fn connected_card(&self) -> Option<Element<'_, Message>> {
         let call = self.call.as_ref()?;
         let secs = call.started.elapsed().as_secs();
+        let speaking = self.speaking();
         Some(
             container(
-                row![
-                    icon("signal", GREEN, 12.0),
-                    column![
-                        text("Voice connected").size(11).color(GREEN),
-                        text(format!(
-                            "{} · {:02}:{:02}",
-                            call.title,
-                            secs / 60,
-                            secs % 60
-                        ))
-                        .size(10)
-                        .color(MUTED),
+                column![
+                    row![
+                        icon("signal", GREEN, 14.0),
+                        column![
+                            text("Voice connected").size(11).color(if speaking {
+                                GREEN
+                            } else {
+                                MUTED
+                            }),
+                            text(format!(
+                                "{} · {:02}:{:02}",
+                                call.title,
+                                secs / 60,
+                                secs % 60
+                            ))
+                            .size(10)
+                            .color(MUTED),
+                        ]
+                        .spacing(1)
+                        .width(Length::Fill),
+                        icon("audio", MUTED, 13.0),
+                        icon_button("phone_off", RED, 14.0, Message::EndCall, false),
                     ]
-                    .spacing(1),
-                    Space::with_width(Length::Fill),
-                    icon_button("phone_off", RED, 14.0, Message::EndCall, false),
+                    .spacing(6)
+                    .align_y(Alignment::Center),
+                    row![
+                        icon_button("camera_off", MUTED, 14.0, Message::ToggleCamera, false),
+                        icon_button("screen", MUTED, 14.0, Message::ToggleScreenShare, false),
+                        icon_button("sparkles", MUTED, 14.0, Message::ChooseActivity, false),
+                        icon_button("audio", MUTED, 14.0, Message::ToggleSoundboard, false),
+                    ]
+                    .spacing(6)
+                    .align_y(Alignment::Center),
                 ]
-                .spacing(6)
-                .align_y(Alignment::Center),
+                .spacing(8),
             )
-            .padding(Padding {
-                top: 6.0,
-                right: 8.0,
-                bottom: 6.0,
-                left: 8.0,
-            })
+            .padding(8)
             .width(Length::Fill)
             .style(|_| container::Style {
-                background: Some(iced::Background::Color(BG_CARD)),
+                background: Some(iced::Background::Color(alpha(ACCENT, 0.12))),
                 border: Border {
-                    color: BORDER,
+                    color: alpha(ACCENT, 0.32),
                     width: 1.0,
-                    radius: 8.0.into(),
+                    radius: 10.0.into(),
                 },
                 ..Default::default()
             })
@@ -2117,58 +2447,82 @@ impl AshcordApp {
                         button::secondary
                     }),
             );
+
+            if is_voice {
+                let mut members: Vec<VoiceParticipant> = self
+                    .voice_states
+                    .values()
+                    .filter(|p| p.channel_id == ch.id)
+                    .cloned()
+                    .collect();
+                if members.is_empty() && is_active_voice {
+                    members = self.call_participants();
+                }
+                members.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
+                let speaking = self.speaking();
+                for p in members {
+                    let is_self =
+                        self.current_user_id.as_deref() == Some(p.id.as_str()) || p.name == "You";
+                    let is_speaking = is_self && speaking;
+                    let avatar_url = self.avatar_url_for(&p.id);
+                    let avatar = self.avatar_view(
+                        &p.name,
+                        avatar_url.as_deref(),
+                        22.0,
+                        if is_self {
+                            ACCENT
+                        } else {
+                            Color::from_rgb(0.35, 0.52, 0.78)
+                        },
+                    );
+                    let avatar = container(avatar)
+                        .padding(2)
+                        .style(move |_| container::Style {
+                            border: Border {
+                                color: if is_speaking {
+                                    GREEN
+                                } else {
+                                    Color::TRANSPARENT
+                                },
+                                width: 2.0,
+                                radius: 15.0.into(),
+                            },
+                            ..Default::default()
+                        });
+                    channels_col = channels_col.push(
+                        row![
+                            Space::with_width(22),
+                            avatar,
+                            text(p.name.clone()).size(12).color(if is_speaking {
+                                GREEN
+                            } else {
+                                MUTED
+                            }),
+                            Space::with_width(Length::Fill),
+                            if p.self_deaf {
+                                icon("headphone_off", RED, 12.0)
+                            } else if p.self_mute {
+                                icon("mic_off", RED, 12.0)
+                            } else if p.self_stream {
+                                icon("screen", GREEN, 12.0)
+                            } else {
+                                icon("signal", alpha(GREEN, 0.5), 12.0)
+                            },
+                        ]
+                        .spacing(6)
+                        .align_y(Alignment::Center)
+                        .padding(Padding {
+                            top: 2.0,
+                            right: 8.0,
+                            bottom: 2.0,
+                            left: 4.0,
+                        }),
+                    );
+                }
+            }
         }
 
-        let ns = if self.settings.audio.noise_suppression_enabled {
-            "NS ON"
-        } else {
-            "NS OFF"
-        };
-        let mic_label = if self.mic_muted { "Unmute" } else { "Mute" };
-        let def_label = if self.deafened { "Undeafen" } else { "Deafen" };
-
-        let mut user_col = column![
-            row![
-                text("you").size(14).color(TEXT),
-                Space::with_width(Length::Fill),
-                text(ns)
-                    .size(11)
-                    .color(if self.settings.audio.noise_suppression_enabled {
-                        GREEN
-                    } else {
-                        MUTED
-                    }),
-            ]
-            .align_y(Alignment::Center),
-            text("online").size(11).color(MUTED),
-            row![
-                button(text(mic_label).size(11).color(TEXT))
-                    .on_press(Message::ToggleMicMute)
-                    .padding([4, 6])
-                    .style(button::secondary),
-                button(text(def_label).size(11).color(TEXT))
-                    .on_press(Message::ToggleDeafen)
-                    .padding([4, 6])
-                    .style(button::secondary),
-                button(text("Settings").size(11).color(TEXT))
-                    .on_press(Message::SwitchScreen(Screen::VoiceSettings))
-                    .padding([4, 6])
-                    .style(button::secondary),
-            ]
-            .spacing(4),
-        ]
-        .spacing(4);
-        if let Some(card) = self.connected_card() {
-            user_col = user_col.push(card);
-        }
-
-        let user_panel = container(user_col)
-            .padding(8)
-            .width(Length::Fill)
-            .style(|_| container::Style {
-                background: Some(iced::Background::Color(BG_PANEL)),
-                ..Default::default()
-            });
+        let user_panel = self.user_panel();
 
         let body = scrollable(channels_col).height(Length::Fill);
         container(column![body, user_panel].spacing(0))
@@ -2284,40 +2638,7 @@ impl AshcordApp {
             );
         }
 
-        let mut user_col = column![
-            row![
-                text("you").size(14).color(TEXT),
-                Space::with_width(Length::Fill),
-                text(if self.settings.audio.noise_suppression_enabled {
-                    "NS ON"
-                } else {
-                    "NS OFF"
-                })
-                .size(11)
-                .color(if self.settings.audio.noise_suppression_enabled {
-                    GREEN
-                } else {
-                    MUTED
-                }),
-            ]
-            .align_y(Alignment::Center),
-            button(text("Settings").size(11).color(TEXT))
-                .on_press(Message::SwitchScreen(Screen::VoiceSettings))
-                .padding([4, 6])
-                .style(button::secondary),
-        ]
-        .spacing(4);
-        if let Some(card) = self.connected_card() {
-            user_col = user_col.push(card);
-        }
-
-        let user_panel = container(user_col)
-            .padding(8)
-            .width(Length::Fill)
-            .style(|_| container::Style {
-                background: Some(iced::Background::Color(BG_PANEL)),
-                ..Default::default()
-            });
+        let user_panel = self.user_panel();
 
         container(column![scrollable(col).height(Length::Fill), user_panel].spacing(0))
             .width(232)
@@ -2329,45 +2650,159 @@ impl AshcordApp {
             .into()
     }
 
-    fn call_tile<'a>(
+    fn call_participants(&self) -> Vec<VoiceParticipant> {
+        let Some(call) = &self.call else {
+            return Vec::new();
+        };
+        let me = self.current_user_id.clone();
+        let mut list: Vec<VoiceParticipant> = self
+            .voice_states
+            .values()
+            .filter(|p| p.channel_id == call.channel_id)
+            .cloned()
+            .collect();
+        if let Some(me_id) = &me {
+            if !list.iter().any(|p| &p.id == me_id) {
+                list.push(VoiceParticipant {
+                    id: me_id.clone(),
+                    name: "You".to_string(),
+                    channel_id: call.channel_id.clone(),
+                    self_mute: self.mic_muted,
+                    self_deaf: self.deafened,
+                    self_stream: self.screen_sharing,
+                });
+            }
+        }
+        if call.is_dm && list.len() < 2 {
+            let peer_id = format!("peer:{}", call.channel_id);
+            if !list.iter().any(|p| p.id == peer_id) {
+                list.push(VoiceParticipant {
+                    id: peer_id,
+                    name: call.title.clone(),
+                    channel_id: call.channel_id.clone(),
+                    self_mute: false,
+                    self_deaf: false,
+                    self_stream: false,
+                });
+            }
+        }
+        if list.is_empty() {
+            list.push(VoiceParticipant {
+                id: "you".to_string(),
+                name: "You".to_string(),
+                channel_id: call.channel_id.clone(),
+                self_mute: self.mic_muted,
+                self_deaf: self.deafened,
+                self_stream: self.screen_sharing,
+            });
+        }
+        list.sort_by(|a, b| {
+            let a_self = me.as_deref() == Some(a.id.as_str()) || a.name == "You";
+            let b_self = me.as_deref() == Some(b.id.as_str()) || b.name == "You";
+            b_self
+                .cmp(&a_self)
+                .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
+        });
+        list
+    }
+
+    fn participant_tile<'a>(
         &'a self,
-        name: &str,
-        sub: &str,
-        color: Color,
-        muted: bool,
+        p: &VoiceParticipant,
+        speaking: bool,
     ) -> Element<'a, Message> {
-        container(
-            column![
-                self.avatar_view(name, None, 88.0, color),
-                text(name.to_string()).size(14).color(TEXT),
-                row![
-                    icon(
-                        if muted { "mic_off" } else { "mic" },
-                        if muted { RED } else { FAINT },
-                        12.0
-                    ),
-                    text(sub.to_string())
-                        .size(11)
-                        .color(if muted { RED } else { MUTED }),
-                ]
-                .spacing(5)
-                .align_y(Alignment::Center),
-            ]
-            .spacing(10)
-            .align_x(Alignment::Center),
-        )
-        .padding(24)
-        .width(Length::FillPortion(1))
-        .style(|_| container::Style {
-            background: Some(iced::Background::Color(BG_CARD)),
-            border: Border {
-                color: BORDER,
-                width: 1.0,
-                radius: 12.0.into(),
+        let is_self = self.current_user_id.as_deref() == Some(p.id.as_str()) || p.name == "You";
+        let avatar_url = self.avatar_url_for(&p.id);
+        let avatar = self.avatar_view(
+            &p.name,
+            avatar_url.as_deref(),
+            84.0,
+            if is_self {
+                ACCENT
+            } else {
+                Color::from_rgb(0.35, 0.52, 0.78)
             },
-            ..Default::default()
-        })
-        .into()
+        );
+        let avatar = container(avatar)
+            .padding(3)
+            .style(move |_| container::Style {
+                border: Border {
+                    color: if speaking { GREEN } else { Color::TRANSPARENT },
+                    width: 3.0,
+                    radius: 51.0.into(),
+                },
+                ..Default::default()
+            });
+
+        let muted = p.self_mute || p.self_deaf;
+        let sub = if speaking {
+            "Speaking".to_string()
+        } else if p.self_deaf {
+            "Deafened".to_string()
+        } else if p.self_mute {
+            "Muted".to_string()
+        } else if p.self_stream {
+            "Screen sharing".to_string()
+        } else {
+            "Connected".to_string()
+        };
+        let mut body = column![
+            avatar,
+            text(p.name.clone()).size(14).color(TEXT),
+            row![
+                icon(
+                    if muted { "mic_off" } else { "mic" },
+                    if muted { RED } else { FAINT },
+                    12.0
+                ),
+                text(sub).size(11).color(if muted {
+                    RED
+                } else if speaking {
+                    GREEN
+                } else {
+                    MUTED
+                }),
+            ]
+            .spacing(5)
+            .align_y(Alignment::Center),
+        ]
+        .spacing(10)
+        .align_x(Alignment::Center);
+
+        if is_self && !muted {
+            let pct = self.level_pct();
+            body = body.push(
+                container(Space::with_width(Length::Fixed(160.0 * pct)))
+                    .width(160.0)
+                    .height(4)
+                    .style(move |_| container::Style {
+                        background: Some(iced::Background::Color(if speaking {
+                            GREEN
+                        } else {
+                            alpha(GREEN, 0.35)
+                        })),
+                        border: Border {
+                            radius: 2.0.into(),
+                            ..Default::default()
+                        },
+                        ..Default::default()
+                    }),
+            );
+        }
+
+        container(body)
+            .padding(22)
+            .width(Length::FillPortion(1))
+            .style(move |_| container::Style {
+                background: Some(iced::Background::Color(BG_CARD)),
+                border: Border {
+                    color: if speaking { alpha(GREEN, 0.6) } else { BORDER },
+                    width: if speaking { 1.5 } else { 1.0 },
+                    radius: 12.0.into(),
+                },
+                ..Default::default()
+            })
+            .into()
     }
 
     fn view_call_screen(&self) -> Element<'_, Message> {
@@ -2376,13 +2811,6 @@ impl AshcordApp {
         };
         let secs = call.started.elapsed().as_secs();
         let duration = format!("{:02}:{:02}", secs / 60, secs % 60);
-        let status = if self.deafened {
-            "Deafened"
-        } else if self.mic_muted {
-            "Muted"
-        } else {
-            "Voice connected"
-        };
 
         let header = container(
             row![
@@ -2416,76 +2844,147 @@ impl AshcordApp {
             ..Default::default()
         });
 
-        let peer_name = call.title.clone();
-        let peer_sub = if call.is_dm {
-            "Call peer"
-        } else {
-            "Voice channel"
-        };
         let ns = if self.settings.audio.noise_suppression_enabled {
-            "on"
+            "noise suppression on"
         } else {
-            "off"
+            "noise suppression off"
         };
+        let participants = self.call_participants();
+        let speaking = self.speaking();
+
+        let mut grid = column![].spacing(12).align_x(Alignment::Center);
+        for chunk in participants.chunks(2) {
+            let mut r = row![].spacing(12).width(Length::Fill);
+            for p in chunk {
+                let self_tile =
+                    self.current_user_id.as_deref() == Some(p.id.as_str()) || p.name == "You";
+                r = r.push(self.participant_tile(p, self_tile && speaking));
+            }
+            if chunk.len() == 1 {
+                r = r.push(container(Space::with_width(0)).width(Length::FillPortion(1)));
+            }
+            grid = grid.push(r);
+        }
 
         let stage = container(
-            column![
+            container(
                 column![
-                    text(peer_name.clone()).size(22).color(TEXT),
-                    text(status).size(12).color(MUTED),
-                    row![
-                        icon("signal", GREEN, 13.0),
-                        text(format!("{duration} · noise suppression {ns}"))
+                    column![
+                        text(call.title.clone()).size(20).color(TEXT),
+                        row![
+                            icon("signal", GREEN, 13.0),
+                            text(format!(
+                                "{} participant(s) · {duration} · {ns}",
+                                participants.len()
+                            ))
                             .size(11)
                             .color(FAINT),
+                        ]
+                        .spacing(6)
+                        .align_y(Alignment::Center),
                     ]
                     .spacing(6)
-                    .align_y(Alignment::Center),
+                    .align_x(Alignment::Center),
+                    Space::with_height(6),
+                    scrollable(grid).height(Length::Fill),
                 ]
-                .spacing(6)
-                .align_x(Alignment::Center),
-                Space::with_height(8),
-                container(
-                    row![
-                        self.call_tile(
-                            "You",
-                            if self.mic_muted { "muted" } else { "talking" },
-                            ACCENT,
-                            self.mic_muted
-                        ),
-                        self.call_tile(
-                            &peer_name,
-                            peer_sub,
-                            Color::from_rgb(0.35, 0.52, 0.78),
-                            false
-                        ),
-                    ]
-                    .spacing(14)
-                    .width(Length::Fill),
-                )
-                .max_width(560.0)
-                .width(Length::Fill),
-            ]
-            .spacing(16)
-            .align_x(Alignment::Center),
+                .spacing(8),
+            )
+            .max_width(760.0)
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .padding(18)
+            .style(|_| container::Style {
+                background: Some(iced::Background::Color(BG_CARD)),
+                border: Border {
+                    color: BORDER,
+                    width: 1.0,
+                    radius: 12.0.into(),
+                },
+                ..Default::default()
+            }),
         )
-        .padding(28)
+        .padding(Padding {
+            top: 16.0,
+            right: 20.0,
+            bottom: 8.0,
+            left: 20.0,
+        })
         .width(Length::Fill)
         .height(Length::Fill);
+
+        let invite_row = container(
+            row![
+                button(
+                    row![
+                        icon("plus", MUTED, 14.0),
+                        text("Invite to voice").size(12).color(TEXT),
+                    ]
+                    .spacing(7)
+                    .align_y(Alignment::Center),
+                )
+                .on_press(Message::InviteToVoice)
+                .padding(Padding {
+                    top: 8.0,
+                    right: 14.0,
+                    bottom: 8.0,
+                    left: 14.0,
+                })
+                .style(outline_style()),
+                button(
+                    row![
+                        icon("sparkles", MUTED, 14.0),
+                        text("Choose activity").size(12).color(TEXT),
+                    ]
+                    .spacing(7)
+                    .align_y(Alignment::Center),
+                )
+                .on_press(Message::ChooseActivity)
+                .padding(Padding {
+                    top: 8.0,
+                    right: 14.0,
+                    bottom: 8.0,
+                    left: 14.0,
+                })
+                .style(outline_style()),
+            ]
+            .spacing(10)
+            .align_y(Alignment::Center),
+        )
+        .width(Length::Fill)
+        .center_x(Length::Fill);
 
         let controls = container(
             row![
                 self.call_control(
-                    "mic_off",
+                    if self.mic_muted { "mic_off" } else { "mic" },
                     if self.mic_muted { "Unmute" } else { "Mute" },
                     self.mic_muted,
                     Message::ToggleMicMute
                 ),
                 self.call_control(
-                    "headphones",
+                    if self.deafened {
+                        "headphone_off"
+                    } else {
+                        "headphones"
+                    },
                     if self.deafened { "Undeafen" } else { "Deafen" },
                     self.deafened,
                     Message::ToggleDeafen
+                ),
+                self.call_control(
+                    if self.camera_on {
+                        "camera"
+                    } else {
+                        "camera_off"
+                    },
+                    if self.camera_on {
+                        "Stop video"
+                    } else {
+                        "Video"
+                    },
+                    self.camera_on,
+                    Message::ToggleCamera
                 ),
                 self.call_control(
                     "screen",
@@ -2494,7 +2993,7 @@ impl AshcordApp {
                     } else {
                         "Share"
                     },
-                    false,
+                    self.screen_sharing,
                     Message::ToggleScreenShare
                 ),
                 self.call_control("phone_off", "Leave", true, Message::EndCall),
@@ -2503,7 +3002,7 @@ impl AshcordApp {
             .align_y(Alignment::Center),
         )
         .padding(Padding {
-            top: 12.0,
+            top: 8.0,
             right: 16.0,
             bottom: 16.0,
             left: 16.0,
@@ -2511,7 +3010,7 @@ impl AshcordApp {
         .width(Length::Fill)
         .center_x(Length::Fill);
 
-        container(column![header, stage, controls])
+        container(column![header, stage, invite_row, controls])
             .width(Length::FillPortion(5))
             .height(Length::Fill)
             .style(|_| container::Style {
@@ -2552,15 +3051,15 @@ impl AshcordApp {
             let hovered = status == button::Status::Hovered;
             button::Style {
                 background: Some(iced::Background::Color(if danger {
-                    alpha(RED, 0.14)
+                    RED
                 } else if hovered {
                     alpha(TEXT, 0.08)
                 } else {
                     BG_CARD
                 })),
-                text_color: tint,
+                text_color: if danger { Color::WHITE } else { tint },
                 border: Border {
-                    color: if danger { alpha(RED, 0.5) } else { BORDER },
+                    color: if danger { RED } else { BORDER },
                     width: 1.0,
                     radius: 9.0.into(),
                 },
@@ -3058,13 +3557,7 @@ impl AshcordApp {
                 ]
                 .spacing(2)
                 .width(Length::Fill),
-                icon_button(
-                    "message",
-                    MUTED,
-                    16.0,
-                    Message::OpenFriendDm(f.id.clone()),
-                    false
-                ),
+                friend_row_actions(f),
             ]
             .spacing(10)
             .align_y(Alignment::Center),
@@ -3963,6 +4456,67 @@ fn friend_status_label(status: &str) -> &'static str {
         "dnd" => "Do Not Disturb",
         _ => "Offline",
     }
+}
+
+/// Per-row actions depend on the relationship type: message/remove for friends,
+/// accept/ignore for incoming, cancel for outgoing, unblock for blocked.
+fn friend_row_actions<'a>(f: &Friend) -> Element<'a, Message> {
+    let mut row = row![].spacing(2).align_y(Alignment::Center);
+    match f.kind {
+        3 => {
+            row = row
+                .push(icon_button(
+                    "check",
+                    GREEN,
+                    16.0,
+                    Message::AcceptFriend(f.id.clone()),
+                    false,
+                ))
+                .push(icon_button(
+                    "x",
+                    RED,
+                    16.0,
+                    Message::RemoveRelationship(f.id.clone()),
+                    false,
+                ));
+        }
+        4 => {
+            row = row.push(icon_button(
+                "x",
+                MUTED,
+                16.0,
+                Message::RemoveRelationship(f.id.clone()),
+                false,
+            ));
+        }
+        2 => {
+            row = row.push(icon_button(
+                "x",
+                MUTED,
+                16.0,
+                Message::RemoveRelationship(f.id.clone()),
+                false,
+            ));
+        }
+        _ => {
+            row = row
+                .push(icon_button(
+                    "message",
+                    MUTED,
+                    16.0,
+                    Message::OpenFriendDm(f.id.clone()),
+                    false,
+                ))
+                .push(icon_button(
+                    "x",
+                    MUTED,
+                    16.0,
+                    Message::RemoveRelationship(f.id.clone()),
+                    false,
+                ));
+        }
+    }
+    row.into()
 }
 
 fn clean_name(input: &str) -> String {

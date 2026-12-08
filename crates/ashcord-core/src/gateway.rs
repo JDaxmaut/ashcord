@@ -27,8 +27,17 @@ pub enum GatewayCommand {
     LeaveVoice {
         guild_id: Option<String>,
     },
+    /// Direct-message call signaling (gateway op 13). `None` ends the call.
+    CallConnect {
+        channel_id: Option<String>,
+    },
     SetPresence {
         status: String, // online/idle/dnd/invisible
+    },
+    RequestGuildMembers {
+        guild_id: String,
+        query: String,
+        limit: u32,
     },
 }
 
@@ -44,10 +53,18 @@ pub enum GatewayEvent {
         channel_id: String,
         message: crate::rest::DiscordMessage,
     },
+    MemberChunk {
+        guild_id: String,
+        members: Vec<crate::rest::DiscordGuildMember>,
+    },
     VoiceStateUpdate {
         guild_id: Option<String>,
         channel_id: Option<String>,
         user_id: Option<String>,
+        name: Option<String>,
+        self_mute: bool,
+        self_deaf: bool,
+        self_stream: bool,
     },
     VoiceServerUpdate {
         guild_id: String,
@@ -158,6 +175,15 @@ fn run_gateway_loop(
                     });
                     send_json(&mut socket, &payload)?;
                 }
+                GatewayCommand::CallConnect { channel_id } => {
+                    let payload = json!({
+                        "op": 13,
+                        "d": {
+                            "channel_id": channel_id,
+                        }
+                    });
+                    send_json(&mut socket, &payload)?;
+                }
                 GatewayCommand::LeaveVoice { guild_id } => {
                     let payload = json!({
                         "op": 4,
@@ -178,6 +204,22 @@ fn run_gateway_loop(
                             "activities": [],
                             "status": status,
                             "afk": false
+                        }
+                    });
+                    send_json(&mut socket, &payload)?;
+                }
+                GatewayCommand::RequestGuildMembers {
+                    guild_id,
+                    query,
+                    limit,
+                } => {
+                    // op 8: request member list for user accounts (bots need intents).
+                    let payload = json!({
+                        "op": 8,
+                        "d": {
+                            "guild_id": guild_id,
+                            "query": query,
+                            "limit": limit,
                         }
                     });
                     send_json(&mut socket, &payload)?;
@@ -281,10 +323,39 @@ fn run_gateway_loop(
                                         .pointer("/d/user_id")
                                         .and_then(|x| x.as_str())
                                         .map(|s| s.to_string());
+                                    let name = v
+                                        .pointer("/d/member/nick")
+                                        .and_then(|x| x.as_str())
+                                        .filter(|s| !s.is_empty())
+                                        .or_else(|| {
+                                            v.pointer("/d/member/user/global_name")
+                                                .and_then(|x| x.as_str())
+                                        })
+                                        .or_else(|| {
+                                            v.pointer("/d/member/user/username")
+                                                .and_then(|x| x.as_str())
+                                        })
+                                        .map(|s| s.to_string());
+                                    let self_mute = v
+                                        .pointer("/d/self_mute")
+                                        .and_then(|x| x.as_bool())
+                                        .unwrap_or(false);
+                                    let self_deaf = v
+                                        .pointer("/d/self_deaf")
+                                        .and_then(|x| x.as_bool())
+                                        .unwrap_or(false);
+                                    let self_stream = v
+                                        .pointer("/d/self_stream")
+                                        .and_then(|x| x.as_bool())
+                                        .unwrap_or(false);
                                     let _ = event_tx.send(GatewayEvent::VoiceStateUpdate {
                                         guild_id,
                                         channel_id,
                                         user_id,
+                                        name,
+                                        self_mute,
+                                        self_deaf,
+                                        self_stream,
                                     });
                                 }
                                 "VOICE_SERVER_UPDATE" => {
@@ -337,6 +408,57 @@ fn run_gateway_loop(
                                         .pointer("/d/id")
                                         .and_then(|x| x.as_str())
                                         .map(|s| s.to_string());
+                                    // Initial voice occupants from the guild snapshot so
+                                    // the sidebar shows who is in each voice channel
+                                    // before anyone changes state.
+                                    if let Some(states) =
+                                        v.pointer("/d/voice_states").and_then(|x| x.as_array())
+                                    {
+                                        for s in states {
+                                            let Some(user_id) = s
+                                                .get("user_id")
+                                                .and_then(|x| x.as_str())
+                                                .filter(|id| !id.is_empty())
+                                                .map(|s| s.to_string())
+                                            else {
+                                                continue;
+                                            };
+                                            let name = s
+                                                .pointer("/member/nick")
+                                                .and_then(|x| x.as_str())
+                                                .filter(|s| !s.is_empty())
+                                                .or_else(|| {
+                                                    s.pointer("/member/user/global_name")
+                                                        .and_then(|x| x.as_str())
+                                                })
+                                                .or_else(|| {
+                                                    s.pointer("/member/user/username")
+                                                        .and_then(|x| x.as_str())
+                                                })
+                                                .map(|s| s.to_string());
+                                            let _ = event_tx.send(GatewayEvent::VoiceStateUpdate {
+                                                guild_id: guild_id.clone(),
+                                                channel_id: s
+                                                    .get("channel_id")
+                                                    .and_then(|x| x.as_str())
+                                                    .map(|s| s.to_string()),
+                                                user_id: Some(user_id),
+                                                name,
+                                                self_mute: s
+                                                    .get("self_mute")
+                                                    .and_then(|x| x.as_bool())
+                                                    .unwrap_or(false),
+                                                self_deaf: s
+                                                    .get("self_deaf")
+                                                    .and_then(|x| x.as_bool())
+                                                    .unwrap_or(false),
+                                                self_stream: s
+                                                    .get("self_stream")
+                                                    .and_then(|x| x.as_bool())
+                                                    .unwrap_or(false),
+                                            });
+                                        }
+                                    }
                                     if let Some(presences) =
                                         v.pointer("/d/presences").and_then(|x| x.as_array())
                                     {
@@ -390,6 +512,26 @@ fn run_gateway_loop(
                                                 members,
                                             });
                                         }
+                                    }
+                                }
+                                "GUILD_MEMBERS_CHUNK" => {
+                                    let guild_id = v
+                                        .pointer("/d/guild_id")
+                                        .and_then(|x| x.as_str())
+                                        .unwrap_or_default()
+                                        .to_string();
+                                    let members = v
+                                        .pointer("/d/members")
+                                        .and_then(|m| {
+                                            serde_json::from_value::<
+                                                Vec<crate::rest::DiscordGuildMember>,
+                                            >(m.clone())
+                                            .ok()
+                                        })
+                                        .unwrap_or_default();
+                                    if !guild_id.is_empty() {
+                                        let _ = event_tx
+                                            .send(GatewayEvent::MemberChunk { guild_id, members });
                                     }
                                 }
                                 _ => {}
