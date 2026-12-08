@@ -71,13 +71,68 @@ pub enum MediaCommand {
     SetMicTest(bool),
     StartInput,
     StopInput,
+    /// Select capture device by name; `None` = system default.
+    SetInputDevice(Option<String>),
+    /// Select playback device by name; `None` = system default.
+    SetOutputDevice(Option<String>),
+    /// Ask the audio thread to enumerate available devices.
+    EnumerateDevices,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum MediaEvent {
-    InputStarted { device: String, sample_rate: u32 },
+    InputStarted {
+        device: String,
+        sample_rate: u32,
+    },
     InputStopped,
     InputError(String),
     Level(AudioLevel),
-    MicTestChunk { samples: Vec<f32>, sample_rate: u32 },
+    MicTestChunk {
+        samples: Vec<f32>,
+        sample_rate: u32,
+    },
+    Devices {
+        inputs: Vec<String>,
+        outputs: Vec<String>,
+    },
+}
+
+/// Label used by the UI for the "no explicit device" entry.
+pub const DEFAULT_DEVICE_LABEL: &str = "System default (auto)";
+
+/// Enumerate capture device names (best effort, deduplicated).
+pub fn list_input_devices() -> Vec<String> {
+    use cpal::traits::{DeviceTrait, HostTrait};
+
+    let host = cpal::default_host();
+    let mut names: Vec<String> = host
+        .input_devices()
+        .map(|devices| {
+            devices
+                .filter_map(|device| device.name().ok())
+                .filter(|name| !name.trim().is_empty())
+                .collect()
+        })
+        .unwrap_or_default();
+    names.dedup();
+    names
+}
+
+/// Enumerate playback device names (best effort, deduplicated).
+pub fn list_output_devices() -> Vec<String> {
+    use cpal::traits::{DeviceTrait, HostTrait};
+
+    let host = cpal::default_host();
+    let mut names: Vec<String> = host
+        .output_devices()
+        .map(|devices| {
+            devices
+                .filter_map(|device| device.name().ok())
+                .filter(|name| !name.trim().is_empty())
+                .collect()
+        })
+        .unwrap_or_default();
+    names.dedup();
+    names
 }

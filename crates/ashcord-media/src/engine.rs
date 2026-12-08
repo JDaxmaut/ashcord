@@ -63,10 +63,13 @@ fn run_audio_loop(
 ) {
     let mut mic_test = false;
     let mut input_active = false;
+    let mut input_device: Option<String> = None;
+    let mut output_device: Option<String> = None;
     let mut _stream_holder: Option<CpalStreamHolder> = None;
     let mut last_level_emit = std::time::Instant::now();
 
     while running.load(Ordering::SeqCst) {
+        let mut restart_input = false;
         while let Ok(cmd) = cmd_rx.try_recv() {
             match cmd {
                 MediaCommand::SetConfig(cfg) => {
@@ -81,7 +84,13 @@ fn run_audio_loop(
                         holder.set_mic_test(enabled);
                     }
                     if enabled && !input_active {
-                        match start_input(config.clone(), mic_test, event_tx.clone()) {
+                        match start_input(
+                            config.clone(),
+                            mic_test,
+                            input_device.as_deref(),
+                            output_device.as_deref(),
+                            event_tx.clone(),
+                        ) {
                             Ok(holder) => {
                                 let name = holder.device_name.clone();
                                 let sr = holder.sample_rate;
@@ -100,7 +109,13 @@ fn run_audio_loop(
                 }
                 MediaCommand::StartInput => {
                     if !input_active {
-                        match start_input(config.clone(), mic_test, event_tx.clone()) {
+                        match start_input(
+                            config.clone(),
+                            mic_test,
+                            input_device.as_deref(),
+                            output_device.as_deref(),
+                            event_tx.clone(),
+                        ) {
                             Ok(holder) => {
                                 let name = holder.device_name.clone();
                                 let sr = holder.sample_rate;
@@ -123,6 +138,51 @@ fn run_audio_loop(
                         input_active = false;
                         let _ = event_tx.send(MediaEvent::InputStopped);
                     }
+                }
+                MediaCommand::SetInputDevice(name) => {
+                    if input_device != name {
+                        input_device = name;
+                        restart_input = input_active;
+                    }
+                }
+                MediaCommand::SetOutputDevice(name) => {
+                    if output_device != name {
+                        output_device = name;
+                        restart_input = input_active;
+                    }
+                }
+                MediaCommand::EnumerateDevices => {
+                    let _ = event_tx.send(MediaEvent::Devices {
+                        inputs: crate::list_input_devices(),
+                        outputs: crate::list_output_devices(),
+                    });
+                }
+            }
+        }
+
+        // Device change while capturing: rebuild the stream so the new device is used.
+        if restart_input {
+            _stream_holder = None;
+            input_active = false;
+            match start_input(
+                config.clone(),
+                mic_test,
+                input_device.as_deref(),
+                output_device.as_deref(),
+                event_tx.clone(),
+            ) {
+                Ok(holder) => {
+                    let name = holder.device_name.clone();
+                    let sr = holder.sample_rate;
+                    _stream_holder = Some(holder);
+                    input_active = true;
+                    let _ = event_tx.send(MediaEvent::InputStarted {
+                        device: name,
+                        sample_rate: sr,
+                    });
+                }
+                Err(e) => {
+                    let _ = event_tx.send(MediaEvent::InputError(e.to_string()));
                 }
             }
         }
@@ -170,14 +230,14 @@ impl CpalStreamHolder {
 fn start_input(
     config: NoiseSuppressionConfig,
     mic_test: bool,
+    input_name: Option<&str>,
+    output_name: Option<&str>,
     event_tx: Sender<MediaEvent>,
 ) -> Result<CpalStreamHolder> {
-    use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
+    use cpal::traits::{DeviceTrait, StreamTrait};
 
     let host = cpal::default_host();
-    let device = host
-        .default_input_device()
-        .ok_or_else(|| Error::Device("no default input device found".into()))?;
+    let device = pick_input_device(&host, input_name)?;
     let device_name = device.name().unwrap_or_else(|_| "Unknown input".into());
     let supported = device
         .default_input_config()
@@ -198,7 +258,7 @@ fn start_input(
     let mut mono_buf: Vec<f32> = Vec::with_capacity(4096);
 
     // Optional local loopback playback: output stream stays on this thread, producer moves into input callback.
-    let (loopback_producer, output_stream) = match make_loopback_output() {
+    let (loopback_producer, output_stream) = match make_loopback_output(output_name) {
         Ok((p, s)) => (Some(Arc::new(parking_lot::Mutex::new(p))), Some(s)),
         Err(_) => (None, None),
     };
@@ -267,13 +327,47 @@ fn start_input(
     })
 }
 
-fn make_loopback_output() -> Result<(ringbuf::HeapProd<f32>, cpal::Stream)> {
-    use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
+fn pick_input_device(host: &cpal::Host, name: Option<&str>) -> Result<cpal::Device> {
+    use cpal::traits::{DeviceTrait, HostTrait};
+
+    if let Some(wanted) = name {
+        let devices = host
+            .input_devices()
+            .map_err(|e| Error::Device(e.to_string()))?;
+        for device in devices {
+            if device.name().ok().as_deref() == Some(wanted) {
+                return Ok(device);
+            }
+        }
+    }
+    host.default_input_device()
+        .ok_or_else(|| Error::Device("no default input device found".into()))
+}
+
+fn pick_output_device(host: &cpal::Host, name: Option<&str>) -> Result<cpal::Device> {
+    use cpal::traits::{DeviceTrait, HostTrait};
+
+    if let Some(wanted) = name {
+        let devices = host
+            .output_devices()
+            .map_err(|e| Error::Device(e.to_string()))?;
+        for device in devices {
+            if device.name().ok().as_deref() == Some(wanted) {
+                return Ok(device);
+            }
+        }
+    }
+    host.default_output_device()
+        .ok_or_else(|| Error::Device("no default output device for mic test".into()))
+}
+
+fn make_loopback_output(
+    output_name: Option<&str>,
+) -> Result<(ringbuf::HeapProd<f32>, cpal::Stream)> {
+    use cpal::traits::{DeviceTrait, StreamTrait};
 
     let host = cpal::default_host();
-    let device = host
-        .default_output_device()
-        .ok_or_else(|| Error::Device("no default output device for mic test".into()))?;
+    let device = pick_output_device(&host, output_name)?;
     let config = device
         .default_output_config()
         .map_err(|e| Error::Config(e.to_string()))?;

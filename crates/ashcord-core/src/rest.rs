@@ -121,6 +121,20 @@ pub struct DiscordGuildMember {
     pub nick: Option<String>,
     #[serde(default)]
     pub avatar: Option<String>,
+    #[serde(default)]
+    pub roles: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DiscordRole {
+    pub id: String,
+    pub name: String,
+    #[serde(default)]
+    pub color: u32,
+    #[serde(default)]
+    pub position: i32,
+    #[serde(default)]
+    pub hoist: bool,
 }
 
 impl DiscordGuildMember {
@@ -302,6 +316,10 @@ impl DiscordRest {
         self.get_json(&format!("/guilds/{guild_id}/members?limit={limit}"))
     }
 
+    pub fn guild_roles(&self, guild_id: &str) -> Result<Vec<DiscordRole>, String> {
+        self.get_json(&format!("/guilds/{guild_id}/roles"))
+    }
+
     pub fn relationships(&self) -> Result<Vec<DiscordRelationship>, String> {
         // User-only endpoint (friends/blocked). May 401 for bot tokens.
         self.get_json("/users/@me/relationships")
@@ -377,6 +395,9 @@ pub enum RestCommand {
     LoadMembers {
         guild_id: String,
     },
+    LoadRoles {
+        guild_id: String,
+    },
     LoadMessages {
         channel_id: String,
     },
@@ -406,6 +427,10 @@ pub enum RestEvent {
     Members {
         guild_id: String,
         members: Vec<DiscordGuildMember>,
+    },
+    Roles {
+        guild_id: String,
+        roles: Vec<DiscordRole>,
     },
     Messages {
         channel_id: String,
@@ -449,6 +474,10 @@ impl RestWorker {
                                 Err(e) => RestEvent::Error(e),
                             }
                         }
+                        RestCommand::LoadRoles { guild_id } => match rest.guild_roles(&guild_id) {
+                            Ok(roles) => RestEvent::Roles { guild_id, roles },
+                            Err(e) => RestEvent::Error(e),
+                        },
                         RestCommand::LoadMessages { channel_id } => {
                             match rest.messages(&channel_id, 50) {
                                 Ok(messages) => RestEvent::Messages {

@@ -22,6 +22,16 @@ pub struct AudioSettings {
     pub mic_test_enabled: bool,
     pub input_device: Option<String>,
     pub output_device: Option<String>,
+    /// Input gain in percent (0..=200, 100 = unity).
+    pub input_volume: u8,
+    /// Output/playback gain in percent (0..=100).
+    pub output_volume: u8,
+    pub echo_cancellation: bool,
+    pub auto_gain: bool,
+    pub vad_enabled: bool,
+    pub qos_priority: bool,
+    /// Duck other apps while speaking, in percent (0..=100).
+    pub attenuation: u8,
 }
 
 impl Default for AudioSettings {
@@ -34,6 +44,13 @@ impl Default for AudioSettings {
             mic_test_enabled: false,
             input_device: None,
             output_device: None,
+            input_volume: 100,
+            output_volume: 100,
+            echo_cancellation: true,
+            auto_gain: true,
+            vad_enabled: true,
+            qos_priority: true,
+            attenuation: 20,
         }
     }
 }

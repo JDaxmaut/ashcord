@@ -53,6 +53,19 @@ pub enum GatewayEvent {
         guild_id: String,
         token: String,
         endpoint: Option<String>,
+        session_id: Option<String>,
+        user_id: Option<String>,
+    },
+    PresenceUpdate {
+        guild_id: Option<String>,
+        user_id: String,
+        status: String,
+    },
+    /// Full (or partial) member/role snapshot delivered inside GUILD_CREATE.
+    GuildSnapshot {
+        guild_id: String,
+        roles: Vec<crate::rest::DiscordRole>,
+        members: Vec<crate::rest::DiscordGuildMember>,
     },
 }
 
@@ -120,7 +133,8 @@ fn run_gateway_loop(
     let mut last_heartbeat = Instant::now();
     let mut seq: Option<i64> = None;
     let mut identified = false;
-    let mut _session_id: Option<String> = None;
+    let mut session_id: Option<String> = None;
+    let mut session_user_id: Option<String> = None;
 
     // Non-blocking-ish loop with short sleeps.
     loop {
@@ -227,7 +241,7 @@ fn run_gateway_loop(
                             let t = v.get("t").and_then(|x| x.as_str()).unwrap_or("");
                             match t {
                                 "READY" => {
-                                    _session_id = v
+                                    session_id = v
                                         .pointer("/d/session_id")
                                         .and_then(|x| x.as_str())
                                         .map(|s| s.to_string());
@@ -235,6 +249,7 @@ fn run_gateway_loop(
                                         .pointer("/d/user/id")
                                         .and_then(|x| x.as_str())
                                         .map(|s| s.to_string());
+                                    session_user_id = user_id.clone();
 
                                     let _ = event_tx.send(GatewayEvent::Ready { user_id });
                                 }
@@ -291,7 +306,91 @@ fn run_gateway_loop(
                                         guild_id,
                                         token,
                                         endpoint,
+                                        session_id: session_id.clone(),
+                                        user_id: session_user_id.clone(),
                                     });
+                                }
+                                "PRESENCE_UPDATE" => {
+                                    if let Some(user_id) = v
+                                        .pointer("/d/user/id")
+                                        .and_then(|x| x.as_str())
+                                        .filter(|id| !id.is_empty())
+                                    {
+                                        let status = v
+                                            .pointer("/d/status")
+                                            .and_then(|x| x.as_str())
+                                            .unwrap_or("offline")
+                                            .to_string();
+                                        let guild_id = v
+                                            .pointer("/d/guild_id")
+                                            .and_then(|x| x.as_str())
+                                            .map(|s| s.to_string());
+                                        let _ = event_tx.send(GatewayEvent::PresenceUpdate {
+                                            guild_id,
+                                            user_id: user_id.to_string(),
+                                            status,
+                                        });
+                                    }
+                                }
+                                "GUILD_CREATE" => {
+                                    let guild_id = v
+                                        .pointer("/d/id")
+                                        .and_then(|x| x.as_str())
+                                        .map(|s| s.to_string());
+                                    if let Some(presences) =
+                                        v.pointer("/d/presences").and_then(|x| x.as_array())
+                                    {
+                                        for p in presences {
+                                            if let Some(user_id) = p
+                                                .pointer("/user/id")
+                                                .and_then(|x| x.as_str())
+                                                .filter(|id| !id.is_empty())
+                                            {
+                                                let status = p
+                                                    .get("status")
+                                                    .and_then(|x| x.as_str())
+                                                    .unwrap_or("offline")
+                                                    .to_string();
+                                                let _ =
+                                                    event_tx.send(GatewayEvent::PresenceUpdate {
+                                                        guild_id: guild_id.clone(),
+                                                        user_id: user_id.to_string(),
+                                                        status,
+                                                    });
+                                            }
+                                        }
+                                    }
+                                    if let Some(gid) = guild_id {
+                                        let roles = v
+                                            .pointer("/d/roles")
+                                            .and_then(|r| {
+                                                serde_json::from_value::<
+                                                    Vec<crate::rest::DiscordRole>,
+                                                >(
+                                                    r.clone()
+                                                )
+                                                .ok()
+                                            })
+                                            .unwrap_or_default();
+                                        let members = v
+                                            .pointer("/d/members")
+                                            .and_then(|m| {
+                                                serde_json::from_value::<
+                                                    Vec<crate::rest::DiscordGuildMember>,
+                                                >(
+                                                    m.clone()
+                                                )
+                                                .ok()
+                                            })
+                                            .unwrap_or_default();
+                                        if !roles.is_empty() || !members.is_empty() {
+                                            let _ = event_tx.send(GatewayEvent::GuildSnapshot {
+                                                guild_id: gid,
+                                                roles,
+                                                members,
+                                            });
+                                        }
+                                    }
                                 }
                                 _ => {}
                             }
