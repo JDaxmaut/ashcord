@@ -251,6 +251,36 @@ impl DiscordRest {
         parse_response(resp, path)
     }
 
+    /// POST a JSON body where Discord answers `204 No Content`.
+    fn post_empty(&self, path: &str, body: &serde_json::Value) -> Result<(), String> {
+        let url = format!("{API_BASE}{path}");
+        let resp = self
+            .client
+            .post(&url)
+            .header(reqwest::header::AUTHORIZATION, &self.token)
+            .header(reqwest::header::ACCEPT, "application/json")
+            .json(body)
+            .send()
+            .map_err(|e| format!("POST {path} failed: {e}"))?;
+        let status = resp.status();
+        if status.is_success() {
+            return Ok(());
+        }
+        if status == reqwest::StatusCode::TOO_MANY_REQUESTS {
+            return Err(format!("Rate limited on {path}; try again in a moment."));
+        }
+        let text = resp.text().unwrap_or_default();
+        let msg = serde_json::from_str::<serde_json::Value>(&text)
+            .ok()
+            .and_then(|v| {
+                v.get("message")
+                    .and_then(|m| m.as_str())
+                    .map(|s| s.to_string())
+            })
+            .unwrap_or_else(|| text.chars().take(200).collect());
+        Err(format!("Discord API {status} on {path}: {msg}"))
+    }
+
     pub fn guilds(&self) -> Result<Vec<DiscordGuild>, String> {
         self.get_json("/users/@me/guilds")
     }
@@ -332,6 +362,12 @@ impl DiscordRest {
 
     pub fn user_dm_channels(&self) -> Result<Vec<DiscordChannel>, String> {
         self.get_json("/users/@me/channels")
+    }
+
+    /// Send a friend request by Discord username (user accounts only).
+    pub fn send_friend_request(&self, username: &str) -> Result<(), String> {
+        let body = serde_json::json!({ "username": username });
+        self.post_empty("/users/@me/relationships", &body)
     }
 }
 
@@ -415,6 +451,9 @@ pub enum RestCommand {
     OpenDm {
         recipient_id: String,
     },
+    SendFriendRequest {
+        username: String,
+    },
 }
 
 #[derive(Debug, Clone)]
@@ -440,6 +479,7 @@ pub enum RestEvent {
     Friends(Vec<DiscordRelationship>),
     DmChannels(Vec<DiscordChannel>),
     DmOpened(DiscordChannel),
+    FriendRequestSent(String),
     Error(String),
 }
 
@@ -503,16 +543,19 @@ impl RestWorker {
                             Err(e) => RestEvent::Error(e),
                         },
                         RestCommand::LoadFriends => match rest.relationships() {
-                            Ok(mut rels) => {
-                                rels.retain(|r| r.is_friend());
-                                RestEvent::Friends(rels)
-                            }
+                            Ok(rels) => RestEvent::Friends(rels),
                             Err(e) => RestEvent::Error(e),
                         },
                         RestCommand::LoadDmChannels => match rest.user_dm_channels() {
                             Ok(channels) => RestEvent::DmChannels(channels),
                             Err(e) => RestEvent::Error(e),
                         },
+                        RestCommand::SendFriendRequest { username } => {
+                            match rest.send_friend_request(&username) {
+                                Ok(()) => RestEvent::FriendRequestSent(username),
+                                Err(e) => RestEvent::Error(e),
+                            }
+                        }
                         RestCommand::OpenDm { recipient_id } => match rest.create_dm(&recipient_id)
                         {
                             Ok(channel) => RestEvent::DmOpened(channel),

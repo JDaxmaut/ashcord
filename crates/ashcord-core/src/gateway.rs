@@ -19,13 +19,13 @@ const GATEWAY_URL: &str = "wss://gateway.discord.gg/?v=9&encoding=json";
 #[derive(Debug, Clone)]
 pub enum GatewayCommand {
     JoinVoice {
-        guild_id: String,
+        guild_id: Option<String>,
         channel_id: String,
         self_mute: bool,
         self_deaf: bool,
     },
     LeaveVoice {
-        guild_id: String,
+        guild_id: Option<String>,
     },
     SetPresence {
         status: String, // online/idle/dnd/invisible
