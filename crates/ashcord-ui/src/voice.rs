@@ -204,8 +204,13 @@ impl Read for MicSource {
                 _ => {
                     // No capture data (muted, no device, or the engine is
                     // restarting). Return one frame of silence rather than 0,
-                    // which symphonia would read as end-of-stream.
-                    let silence = out.len().min(960 * 4);
+                    // which symphonia would read as end-of-stream. Keep the
+                    // byte count a whole number of f32 samples so the PCM
+                    // reader never sees a torn sample.
+                    let mut silence = out.len().min(960 * 4);
+                    if silence >= 4 {
+                        silence &= !3;
+                    }
                     for byte in &mut out[..silence] {
                         *byte = 0;
                     }

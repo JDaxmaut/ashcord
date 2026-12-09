@@ -355,6 +355,12 @@ pub struct AshcordApp {
     screen_sharing: bool,
     camera_on: bool,
     voice_states: HashMap<String, VoiceParticipant>,
+    /// Our own voice session id from VOICE_STATE_UPDATE (`d.session_id`).
+    /// Cached so a VOICE_SERVER_UPDATE arriving first can still complete the
+    /// voice handshake. This is NOT the gateway session id.
+    voice_session_id: Option<String>,
+    /// Voice join requested before READY delivered our user id.
+    pending_voice_join: Option<(Option<String>, String, String, bool)>,
 
     // Chat view state: scroll anchoring, per-channel chat, edit/typing, images.
     pal: UiPalette,
@@ -724,6 +730,8 @@ impl AshcordApp {
             screen_sharing: false,
             camera_on: false,
             voice_states: HashMap::new(),
+            voice_session_id: None,
+            pending_voice_join: None,
             pal: UiPalette::DEFAULT,
             chat_scroll: scrollable::Id::new("chat-feed"),
             chat_at_bottom: true,
@@ -1556,6 +1564,12 @@ impl AshcordApp {
         self.gateway = None;
         let _ = self.audio.send(MediaCommand::SetVoiceCapture(false));
         self.real_mode = false;
+        // Drop the previous account's visible state too, not just the caches:
+        // logging out used to leave the old server rail and member list on screen.
+        self.guilds.clear();
+        self.members.clear();
+        self.selected_guild = 0;
+        self.selected_channel = 0;
         self.member_cache.clear();
         self.role_cache.clear();
         self.presence.clear();
@@ -1570,6 +1584,8 @@ impl AshcordApp {
         self.editing = None;
         self.typing.clear();
         self.voice_states.clear();
+        self.voice_session_id = None;
+        self.pending_voice_join = None;
         self.active_voice_channel = None;
         self.call = None;
         self.images_dirty = true;
@@ -1681,6 +1697,14 @@ impl AshcordApp {
         title: String,
         is_dm: bool,
     ) {
+        // The voice identify needs our user id from READY. Without it the join
+        // used to be silently skipped, leaving a dead call surface; defer it
+        // and replay once READY arrives instead.
+        if self.voice.is_some() && self.current_user_id.is_none() {
+            self.pending_voice_join = Some((guild_id, channel_id, title, is_dm));
+            self.rest_status = "Waiting for Discord connection before joining voice...".to_string();
+            return;
+        }
         self.active_voice_channel = Some(channel_id.clone());
         self.screen_sharing = false;
         self.camera_on = false;
@@ -1771,6 +1795,7 @@ impl AshcordApp {
             self.rest_status = format!("Left call: {}", call.title);
         }
         self.pending_dm_ring = None;
+        self.pending_voice_join = None;
         self.end_call_local();
     }
 
@@ -1780,6 +1805,8 @@ impl AshcordApp {
         self.call = None;
         self.active_voice_channel = None;
         self.pending_dm_ring = None;
+        self.pending_voice_join = None;
+        self.voice_session_id = None;
         self.screen_sharing = false;
         self.camera_on = false;
         let _ = self.audio.send(MediaCommand::SetMicTest(false));
@@ -2152,6 +2179,9 @@ impl AshcordApp {
             GatewayEvent::Ready { user_id } => {
                 self.current_user_id = user_id;
                 self.gateway_status = "Gateway: ready (real-time on)".to_string();
+                if let Some((guild_id, channel_id, title, is_dm)) = self.pending_voice_join.take() {
+                    self.join_voice(guild_id, channel_id, title, is_dm);
+                }
             }
             GatewayEvent::Resumed => {
                 self.gateway_status = "Gateway: resumed (real-time on)".to_string();
@@ -2230,11 +2260,14 @@ impl AshcordApp {
                     // Hand our own session id to the voice transport; it needs
                     // it to authenticate with the voice websocket.
                     if is_me {
-                        if let (Some(voice), Some(session_id)) = (&self.voice, session_id) {
-                            let _ = voice.send(VoiceCommand::SelfState {
-                                session_id,
-                                channel_id: channel_id.clone(),
-                            });
+                        if let Some(session_id) = session_id.clone() {
+                            self.voice_session_id = Some(session_id.clone());
+                            if let Some(voice) = &self.voice {
+                                let _ = voice.send(VoiceCommand::SelfState {
+                                    session_id,
+                                    channel_id: channel_id.clone(),
+                                });
+                            }
                         }
                     }
                     match channel_id.clone() {
@@ -2258,12 +2291,18 @@ impl AshcordApp {
                                 },
                             );
                             if is_me {
+                                let in_dm_call = self
+                                    .call
+                                    .as_ref()
+                                    .is_some_and(|call| call.is_dm && call.channel_id == channel);
                                 if let Some(gid) = guild_id.as_deref() {
                                     let selected_guild_id =
                                         self.guilds.get(self.selected_guild).map(|g| g.id.as_str());
                                     if selected_guild_id == Some(gid) {
                                         self.active_voice_channel = Some(channel);
                                     }
+                                } else if in_dm_call {
+                                    self.active_voice_channel = Some(channel);
                                 }
                             }
                         }
@@ -2294,13 +2333,12 @@ impl AshcordApp {
             }
             GatewayEvent::VoiceServerUpdate {
                 guild_id,
+                channel_id,
                 token,
                 endpoint,
-                session_id,
-                ..
             } => {
                 let selected_guild_id = self.guilds.get(self.selected_guild).map(|g| g.id.clone());
-                if selected_guild_id.as_deref() == Some(guild_id.as_str()) {
+                if guild_id.is_some() && selected_guild_id == guild_id {
                     self.rest_status = match endpoint.as_deref() {
                         Some(ep) => format!("Voice server ready ({ep})."),
                         None => "Voice server update received (no endpoint).".to_string(),
@@ -2308,27 +2346,34 @@ impl AshcordApp {
                 }
 
                 // Forward the voice credentials to the transport, but only for
-                // the channel we are actually joining.
-                let expected = self.call.as_ref().map(|call| {
-                    let id = if call.is_dm {
-                        call.channel_id.clone()
+                // the call we are actually joining. Guild calls are addressed
+                // by guild id; private calls by the DM channel id (Discord
+                // sends `guild_id: null` plus `channel_id` for those, so the
+                // old guild-id comparison never matched a DM call).
+                let matches_call = self.call.as_ref().is_some_and(|call| {
+                    if call.is_dm {
+                        channel_id.as_deref() == Some(call.channel_id.as_str())
                     } else {
-                        call.guild_id.clone().unwrap_or_default()
-                    };
-                    (id, call.channel_id.clone())
+                        guild_id.is_some() && guild_id == call.guild_id
+                    }
                 });
-                if let (Some((expected_id, call_channel)), Some(voice), Some(ep), Some(sid)) =
-                    (expected, &self.voice, endpoint, session_id)
-                {
-                    if expected_id == guild_id {
+                if matches_call {
+                    if let (Some(voice), Some(ep)) = (&self.voice, endpoint) {
                         let _ = voice.send(VoiceCommand::ServerUpdate {
                             endpoint: ep,
                             token,
                         });
-                        let _ = voice.send(VoiceCommand::SelfState {
-                            session_id: sid,
-                            channel_id: Some(call_channel),
-                        });
+                        // VOICE_STATE_UPDATE normally arrives first, but if the
+                        // server update won the race, complete the handshake
+                        // with the cached voice session id.
+                        if let (Some(sid), Some(call)) =
+                            (self.voice_session_id.clone(), self.call.as_ref())
+                        {
+                            let _ = voice.send(VoiceCommand::SelfState {
+                                session_id: sid,
+                                channel_id: Some(call.channel_id.clone()),
+                            });
+                        }
                     }
                 }
             }

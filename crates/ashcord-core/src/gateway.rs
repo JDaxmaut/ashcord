@@ -99,11 +99,12 @@ pub enum GatewayEvent {
         session_id: Option<String>,
     },
     VoiceServerUpdate {
-        guild_id: String,
+        /// `None` for private (DM/group) calls.
+        guild_id: Option<String>,
+        /// Set for private calls: the DM channel id addresses the voice server.
+        channel_id: Option<String>,
         token: String,
         endpoint: Option<String>,
-        session_id: Option<String>,
-        user_id: Option<String>,
     },
     /// CALL_CREATE / CALL_UPDATE / CALL_DELETE for a private (DM/group) call.
     /// `ringing` is the set of users Discord is currently ringing; `None`
@@ -503,12 +504,8 @@ fn run_connection(
                                     .pointer("/d/self_stream")
                                     .and_then(|x| x.as_bool())
                                     .unwrap_or(false);
-                                let session_id = if user_id.is_some() && user_id == session.user_id
-                                {
-                                    session.id.clone()
-                                } else {
-                                    None
-                                };
+                                let session_id =
+                                    self_voice_session_id(&v, session.user_id.as_deref());
                                 let _ = event_tx.send(GatewayEvent::VoiceStateUpdate {
                                     guild_id,
                                     channel_id,
@@ -524,8 +521,13 @@ fn run_connection(
                                 let guild_id = v
                                     .pointer("/d/guild_id")
                                     .and_then(|x| x.as_str())
-                                    .unwrap_or_default()
-                                    .to_string();
+                                    .map(|s| s.to_string());
+                                // Private calls send `guild_id: null` and address
+                                // the voice server by the DM channel id instead.
+                                let channel_id = v
+                                    .pointer("/d/channel_id")
+                                    .and_then(|x| x.as_str())
+                                    .map(|s| s.to_string());
                                 let token = v
                                     .pointer("/d/token")
                                     .and_then(|x| x.as_str())
@@ -537,10 +539,9 @@ fn run_connection(
                                     .map(|s| s.to_string());
                                 let _ = event_tx.send(GatewayEvent::VoiceServerUpdate {
                                     guild_id,
+                                    channel_id,
                                     token,
                                     endpoint,
-                                    session_id: session.id.clone(),
-                                    user_id: session.user_id.clone(),
                                 });
                             }
                             "CALL_CREATE" | "CALL_UPDATE" | "CALL_DELETE" => {
@@ -728,6 +729,20 @@ fn identify_payload(token: &str) -> Value {
     })
 }
 
+/// The voice session id for our own VOICE_STATE_UPDATE. It lives in the
+/// payload (`d.session_id`) and is NOT the gateway session id: the voice
+/// websocket identify authenticates with this value, so mixing the two up
+/// makes Discord reject the voice connection and no audio ever flows.
+fn self_voice_session_id(v: &Value, self_user_id: Option<&str>) -> Option<String> {
+    let user_id = v.pointer("/d/user_id").and_then(|x| x.as_str())?;
+    if Some(user_id) != self_user_id {
+        return None;
+    }
+    v.pointer("/d/session_id")
+        .and_then(|x| x.as_str())
+        .map(|s| s.to_string())
+}
+
 /// Display name from a voice-state-like object: nick > global_name > username.
 fn voice_state_name(v: &Value, member_prefix: &str) -> Option<String> {
     v.pointer(&format!("{member_prefix}/nick"))
@@ -866,6 +881,22 @@ mod tests {
         assert!(!s.can_resume());
         s.seq = Some(42);
         assert!(s.can_resume());
+    }
+
+    #[test]
+    fn voice_session_id_comes_from_payload_not_gateway_session() {
+        let v = json!({"d": {"user_id": "42", "session_id": "voice-session-abc"}});
+        assert_eq!(
+            self_voice_session_id(&v, Some("42")).as_deref(),
+            Some("voice-session-abc")
+        );
+        // Other users' states never carry our session forward.
+        assert_eq!(self_voice_session_id(&v, Some("43")), None);
+        assert_eq!(self_voice_session_id(&v, None), None);
+        // A missing session id stays None; it must never fall back to the
+        // gateway session id.
+        let v = json!({"d": {"user_id": "42"}});
+        assert_eq!(self_voice_session_id(&v, Some("42")), None);
     }
 
     #[test]

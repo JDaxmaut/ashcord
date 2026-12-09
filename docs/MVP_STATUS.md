@@ -100,12 +100,14 @@ Binary: `D:\ashcord\target\debug\ashcord-desktop.exe`.
 
 The token is a **Discord user account token** (not a bot token, not an app
 client secret). It can be obtained either by the in-app email/password login or
-pasted manually in the Account screen (input is masked). It is stored in the
-**Windows Credential Manager** (per-user, DPAPI-encrypted) under
-`dev.ashcord.Ashcord/discord-token`, not in `settings.json`: the token field is
-skipped when the settings file is written, and a legacy plaintext token is
-migrated into the vault and stripped from the file on the next launch. Treat it
-like a password: do not share it, and revoke/change it if exposed.
+pasted manually in the Account screen (input is masked). **Warning:** Discord's
+Terms of Service prohibit self-botting with user tokens; accounts used this way
+can be banned. Production use must go through OAuth2 or a bot account.
+It is stored in the **Windows Credential Manager** (per-user, DPAPI-encrypted)
+under `dev.ashcord.Ashcord/discord-token`, not in `settings.json`: the token
+field is skipped when the settings file is written, and a legacy plaintext token
+is migrated into the vault and stripped from the file on the next launch. Treat
+it like a password: do not share it, and revoke/change it if exposed.
 
 Password login caveats: Discord may answer with an MFA requirement (handled:
 ticket + 2FA code field) or a captcha/anti-abuse challenge (not handled; the UI
