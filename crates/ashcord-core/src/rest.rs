@@ -544,7 +544,10 @@ impl DiscordRest {
 
     /// Send a friend request by Discord username (user accounts only).
     pub fn send_friend_request(&self, username: &str) -> Result<(), String> {
-        let body = serde_json::json!({ "username": username });
+        // Modern (pomo) usernames need an explicit discriminator of 0; without
+        // it Discord rejects the request with 400 Invalid Form Body, so the
+        // Add Friend button silently failed for every new-style username.
+        let body = serde_json::json!({ "username": username, "discriminator": 0 });
         self.post_empty("/users/@me/relationships", &body)
     }
 }

@@ -519,6 +519,7 @@ fn make_loopback_output(
     let prebuffer = (input_rate as usize / 50).max(64);
 
     let mut primed = false;
+    let mut started = false;
     let mut pos = 0.0f64;
     let mut cur = 0.0f32;
     let mut next = 0.0f32;
@@ -527,12 +528,18 @@ fn make_loopback_output(
         .build_output_stream(
             &stream_config,
             move |data: &mut [f32], _| {
-                if consumer.occupied_len() < prebuffer {
-                    for s in data.iter_mut() {
-                        *s = 0.0;
+                // Same latch as call playback: gate on the prebuffer only until
+                // the monitor first starts, then drain continuously so the test
+                // tone is not chopped into silence bursts.
+                if !started {
+                    if consumer.occupied_len() < prebuffer {
+                        for s in data.iter_mut() {
+                            *s = 0.0;
+                        }
+                        primed = false;
+                        return;
                     }
-                    primed = false;
-                    return;
+                    started = true;
                 }
                 if !primed {
                     cur = consumer.try_pop().unwrap_or(0.0);
@@ -694,6 +701,11 @@ impl VoiceOutput {
         let prebuffer = (out_rate as usize / 25).max(64) * 2;
         let flush = Arc::new(AtomicBool::new(false));
         let flush_cb = flush.clone();
+        // Latch: only gate on the prebuffer until playback first starts. After
+        // that, keep draining every callback (try_pop yields 0.0 when empty).
+        // Re-gating on every dip below the prebuffer chopped remote audio into
+        // bursts of silence, which is why calls sounded mute/garbled.
+        let mut started = false;
 
         let stream = device
             .build_output_stream(
@@ -701,12 +713,16 @@ impl VoiceOutput {
                 move |data: &mut [f32], _| {
                     if flush_cb.swap(false, Ordering::Relaxed) {
                         while consumer.try_pop().is_some() {}
+                        started = false;
                     }
-                    if consumer.occupied_len() < prebuffer {
-                        for s in data.iter_mut() {
-                            *s = 0.0;
+                    if !started {
+                        if consumer.occupied_len() < prebuffer {
+                            for s in data.iter_mut() {
+                                *s = 0.0;
+                            }
+                            return;
                         }
-                        return;
+                        started = true;
                     }
                     let gain = f32::from_bits(gain.load(Ordering::Relaxed));
                     for frame in data.chunks_mut(channels) {
