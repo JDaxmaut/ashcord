@@ -1,6 +1,8 @@
 /target/
 **/target/
 /audit/
+# Separate local working copy; never commit or stage it.
+/test/
 **/*.log
 .DS_Store
 Thumbs.db
