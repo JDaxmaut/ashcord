@@ -41,7 +41,11 @@ populated from the logged-in Discord account:
   signalled through the app's own gateway (op 4). Starting a DM call sends
   `CALL_CONNECT` (op 13) and then runs the same Songbird media path, with the
   DM channel id acting as the voice server id, so private calls carry real
-  audio too. The call surface shows every participant reported by the Gateway,
+  audio too. Incoming private calls are parsed from `CALL_CREATE` /
+  `CALL_UPDATE` / `CALL_DELETE`: a ringing call shows an Accept/Decline prompt,
+  accepting joins the same media path, declining posts `call/stop-ringing`, and
+  a deleted call tears the local call down. The call surface shows every
+  participant reported by the Gateway,
   mute/deafen/stream flags, a live call timer, and a speaking indicator driven
   by the local mic level. The user panel shows the connected call (channel,
   duration, camera/share/activity/soundboard buttons) above the
@@ -64,9 +68,8 @@ populated from the logged-in Discord account:
 1. Plugin runtime execution (WASM/native sandbox with host functions); currently
    declarative manifests plus manager lifecycle.
 2. Media transport for camera/screen share (buttons currently toggle state only).
-3. Incoming DM call events (`CALL_CREATE` / `CALL_UPDATE`) are not parsed yet.
-4. Secure token storage (OS keychain) and OAuth2 login flow.
-5. Per-server custom emoji are shown by name (`:name:`) because the bundled iced
+3. Secure token storage (OS keychain) and OAuth2 login flow.
+4. Per-server custom emoji are shown by name (`:name:`) because the bundled iced
    font has no emoji glyphs yet.
 
 ## Verification (actual commands)

@@ -178,6 +178,26 @@ fn accent_style() -> impl Fn(&iced::Theme, button::Status) -> button::Style {
     }
 }
 
+/// Solid coloured button used by the incoming-call prompt (accept/decline).
+fn solid_style(base: Color) -> impl Fn(&iced::Theme, button::Status) -> button::Style {
+    move |_theme, status| {
+        let hovered = matches!(status, button::Status::Hovered);
+        button::Style {
+            background: Some(iced::Background::Color(if hovered {
+                alpha(base, 0.82)
+            } else {
+                base
+            })),
+            text_color: Color::WHITE,
+            border: Border {
+                radius: 8.0.into(),
+                ..Default::default()
+            },
+            ..Default::default()
+        }
+    }
+}
+
 /// Outlined neutral button used for secondary call actions.
 fn outline_style() -> impl Fn(&iced::Theme, button::Status) -> button::Style {
     move |_theme, status| {
@@ -325,6 +345,10 @@ pub struct AshcordApp {
     // Local voice UI state (real Discord voice transport is next).
     active_voice_channel: Option<String>,
     call: Option<CallState>,
+    /// A private call currently ringing this account (CALL_CREATE/CALL_UPDATE).
+    incoming_call: Option<IncomingCall>,
+    /// Outgoing DM call waiting for Discord to report the call so it can ring.
+    pending_dm_ring: Option<(String, Instant)>,
     screen_sharing: bool,
     camera_on: bool,
     voice_states: HashMap<String, VoiceParticipant>,
@@ -350,6 +374,13 @@ struct CallState {
     channel_id: String,
     started: std::time::Instant,
     is_dm: bool,
+}
+
+#[derive(Debug, Clone)]
+struct IncomingCall {
+    channel_id: String,
+    name: String,
+    started: Instant,
 }
 
 #[derive(Debug, Clone)]
@@ -478,6 +509,8 @@ pub enum Message {
     AcceptFriend(String),
     RemoveRelationship(String),
     StartDmCall(String),
+    AcceptIncomingCall,
+    DeclineIncomingCall,
     EndCall,
     ToggleScreenShare,
     ToggleCamera,
@@ -682,6 +715,8 @@ impl AshcordApp {
             },
             active_voice_channel: None,
             call: None,
+            incoming_call: None,
+            pending_dm_ring: None,
             screen_sharing: false,
             camera_on: false,
             voice_states: HashMap::new(),
@@ -733,6 +768,7 @@ impl AshcordApp {
         // Fast ticks only while something animates (call meter, mic test,
         // login, typing indicators); otherwise poll at a calmer rate.
         let fast = self.call.is_some()
+            || self.incoming_call.is_some()
             || self.settings.audio.mic_test_enabled
             || self.login_result_rx.is_some()
             || !self.typing.is_empty();
@@ -792,6 +828,16 @@ impl AshcordApp {
                     users.retain(|_, (_, t)| now.duration_since(*t) < Duration::from_secs(6));
                     !users.is_empty()
                 });
+
+                // Fallback for outgoing DM calls: ring once the media join has
+                // had a moment to register the call, even if Discord never sent
+                // a matching CALL_CREATE/CALL_UPDATE.
+                if let Some((channel_id, since)) = self.pending_dm_ring.clone() {
+                    if now.duration_since(since) > Duration::from_millis(2500) {
+                        self.pending_dm_ring = None;
+                        self.ring_dm_call(&channel_id);
+                    }
+                }
 
                 // Poll real Discord REST events (guilds/channels/messages).
                 let events: Vec<RestEvent> = self
@@ -1079,6 +1125,8 @@ impl AshcordApp {
                 }
             }
             Message::StartDmCall(channel_id) => self.start_dm_call(channel_id),
+            Message::AcceptIncomingCall => self.accept_incoming_call(),
+            Message::DeclineIncomingCall => self.decline_incoming_call(),
             Message::FriendsTabSelected(tab) => {
                 self.friends_tab = tab;
                 self.selected_dm_channel = None;
@@ -1651,12 +1699,8 @@ impl AshcordApp {
 
     fn leave_call(&mut self) {
         if let Some(call) = &self.call {
-            if call.is_dm {
-                if let Some(gw) = &self.gateway {
-                    let _ = gw.send(GatewayCommand::CallConnect { channel_id: None });
-                }
-            }
             if let Some(voice) = &self.voice {
+                // op 4 with no guild id leaves a DM call; no op 13 needed.
                 let _ = voice.send(VoiceCommand::Leave);
             } else if !call.is_dm {
                 if let Some(gw) = &self.gateway {
@@ -1667,6 +1711,7 @@ impl AshcordApp {
             }
             self.rest_status = format!("Left call: {}", call.title);
         }
+        self.pending_dm_ring = None;
         self.end_call_local();
     }
 
@@ -1675,6 +1720,7 @@ impl AshcordApp {
     fn end_call_local(&mut self) {
         self.call = None;
         self.active_voice_channel = None;
+        self.pending_dm_ring = None;
         self.screen_sharing = false;
         self.camera_on = false;
         let _ = self.audio.send(MediaCommand::SetMicTest(false));
@@ -1689,14 +1735,149 @@ impl AshcordApp {
             self.rest_status = "Open a direct message first to start a call.".to_string();
             return;
         }
+        // Starting a call for the DM we are being rung from is just accepting.
+        if self
+            .incoming_call
+            .as_ref()
+            .is_some_and(|incoming| incoming.channel_id == id)
+        {
+            self.accept_incoming_call();
+            return;
+        }
         let name = self
             .dm_channels
             .iter()
             .find(|c| c.id == id)
             .map(|c| c.name.clone())
             .unwrap_or_else(|| "Direct call".to_string());
+        // Ring once Discord reports the call as active (CALL_CREATE/UPDATE).
+        // The fallback in `Tick` covers servers that report it late.
+        self.pending_dm_ring = Some((id.clone(), Instant::now()));
         self.join_voice(None, id, name, true);
-        self.rest_status = "Starting direct call...".to_string();
+        self.rest_status = "Calling...".to_string();
+    }
+
+    fn accept_incoming_call(&mut self) {
+        let Some(incoming) = self.incoming_call.take() else {
+            return;
+        };
+        self.join_voice(
+            None,
+            incoming.channel_id.clone(),
+            incoming.name.clone(),
+            true,
+        );
+        self.rest_status = format!("Joining call with {}...", incoming.name);
+    }
+
+    fn decline_incoming_call(&mut self) {
+        let Some(incoming) = self.incoming_call.take() else {
+            return;
+        };
+        if let Some(worker) = &self.rest {
+            let _ = worker.send(RestCommand::StopRingingCall {
+                channel_id: incoming.channel_id.clone(),
+            });
+        }
+        self.rest_status = format!("Declined call from {}.", incoming.name);
+    }
+
+    fn dm_call_name(&self, channel_id: &str) -> String {
+        self.dm_channels
+            .iter()
+            .find(|c| c.id == channel_id)
+            .map(|c| c.name.clone())
+            .unwrap_or_else(|| "Direct call".to_string())
+    }
+
+    /// Ring the other side of an outgoing DM call. Best-effort: the call may
+    /// already have been answered or the REST worker may be gone.
+    fn ring_dm_call(&mut self, channel_id: &str) {
+        if let Some(worker) = &self.rest {
+            let _ = worker.send(RestCommand::RingCall {
+                channel_id: channel_id.to_string(),
+            });
+        }
+    }
+
+    /// Handle CALL_CREATE / CALL_UPDATE / CALL_DELETE for a private call.
+    fn handle_call_changed(&mut self, channel_id: String, ringing: Option<Vec<String>>) {
+        let me = self.current_user_id.clone();
+        let name = self.dm_call_name(&channel_id);
+        let in_this_call = self
+            .call
+            .as_ref()
+            .is_some_and(|call| call.is_dm && call.channel_id == channel_id);
+
+        match ringing {
+            Some(ringing) => {
+                let rings_me = me
+                    .as_ref()
+                    .is_some_and(|id| ringing.iter().any(|user| user == id));
+
+                if rings_me && !in_this_call {
+                    let already = self
+                        .incoming_call
+                        .as_ref()
+                        .is_some_and(|incoming| incoming.channel_id == channel_id);
+                    if !already {
+                        if !self.dm_channels.iter().any(|c| c.id == channel_id) {
+                            if let Some(worker) = &self.rest {
+                                let _ = worker.send(RestCommand::LoadDmChannels);
+                            }
+                        }
+                        self.incoming_call = Some(IncomingCall {
+                            channel_id: channel_id.clone(),
+                            name: name.clone(),
+                            started: Instant::now(),
+                        });
+                        self.rest_status = format!("Incoming call from {name}.");
+                    }
+                } else if !rings_me
+                    && self
+                        .incoming_call
+                        .as_ref()
+                        .is_some_and(|incoming| incoming.channel_id == channel_id)
+                {
+                    // Caller cancelled, or we were removed from the ring set.
+                    self.incoming_call = None;
+                    self.rest_status = format!("Call from {name} ended.");
+                }
+
+                // Outgoing call: Discord reports the call once it is active;
+                // only then does the ring endpoint do anything.
+                if !rings_me
+                    && self
+                        .pending_dm_ring
+                        .as_ref()
+                        .is_some_and(|(pending, _)| pending == &channel_id)
+                {
+                    self.pending_dm_ring = None;
+                    if in_this_call {
+                        self.ring_dm_call(&channel_id);
+                    }
+                }
+            }
+            None => {
+                if self
+                    .incoming_call
+                    .as_ref()
+                    .is_some_and(|incoming| incoming.channel_id == channel_id)
+                {
+                    self.incoming_call = None;
+                    self.rest_status = format!("Missed call from {name}.");
+                }
+                if in_this_call {
+                    if let Some(voice) = &self.voice {
+                        let _ = voice.send(VoiceCommand::Leave);
+                    }
+                    self.end_call_local();
+                    self.rest_status = format!("Call ended: {name}.");
+                }
+                self.voice_states
+                    .retain(|_, participant| participant.channel_id != channel_id);
+            }
+        }
     }
 
     /// Push the current mute/deafen flags to Discord so other clients see them.
@@ -2092,6 +2273,12 @@ impl AshcordApp {
                     }
                 }
             }
+            GatewayEvent::CallChanged {
+                channel_id,
+                ringing,
+            } => {
+                self.handle_call_changed(channel_id, ringing);
+            }
             GatewayEvent::PresenceUpdate {
                 user_id, status, ..
             } => {
@@ -2349,6 +2536,15 @@ impl AshcordApp {
                         kind: ChannelKind::Text,
                     })
                     .collect();
+                if let Some(incoming) = &mut self.incoming_call {
+                    if let Some(ch) = self
+                        .dm_channels
+                        .iter()
+                        .find(|c| c.id == incoming.channel_id)
+                    {
+                        incoming.name = ch.name.clone();
+                    }
+                }
             }
             RestEvent::DmOpened(channel) => {
                 let ch = Channel {
@@ -2416,6 +2612,25 @@ impl AshcordApp {
                     self.chat.retain(|m| m.id != message_id);
                 }
                 self.rest_status = "Message deleted.".to_string();
+            }
+            RestEvent::CallRang { channel_id } => {
+                if self
+                    .call
+                    .as_ref()
+                    .is_some_and(|call| call.channel_id == channel_id)
+                {
+                    self.rest_status = "Ringing...".to_string();
+                }
+            }
+            RestEvent::CallRingStopped { channel_id } => {
+                if self
+                    .incoming_call
+                    .as_ref()
+                    .is_some_and(|incoming| incoming.channel_id == channel_id)
+                {
+                    self.incoming_call = None;
+                }
+                self.rest_status = "Call declined.".to_string();
             }
             RestEvent::Error(e) => {
                 if e.contains("401") || e.contains("Unauthorized") {
@@ -2781,10 +2996,90 @@ impl AshcordApp {
     }
 
     pub fn view(&self) -> Element<'_, Message> {
-        column![self.view_topbar(), self.view_content()]
+        let base = column![self.view_topbar(), self.view_content()]
             .spacing(0)
             .width(Length::Fill)
+            .height(Length::Fill);
+        match &self.incoming_call {
+            Some(incoming) => stack![base, self.view_incoming_call(incoming)].into(),
+            None => base.into(),
+        }
+    }
+
+    /// Modal prompt shown while a private call is ringing this account.
+    fn view_incoming_call(&self, incoming: &IncomingCall) -> Element<'_, Message> {
+        let secs = incoming.started.elapsed().as_secs();
+        let ring = format!("{:02}:{:02}", secs / 60, secs % 60);
+
+        let card = container(
+            column![
+                row![
+                    icon("phone", GREEN(), 16.0),
+                    text("INCOMING CALL")
+                        .size(11)
+                        .color(GREEN())
+                        .font(iced::Font::MONOSPACE),
+                    Space::with_width(8),
+                    text(ring).size(11).color(FAINT()),
+                ]
+                .spacing(8)
+                .align_y(Alignment::Center),
+                text(incoming.name.clone()).size(22).color(TEXT()),
+                text("is calling you").size(12).color(MUTED()),
+                Space::with_height(4),
+                row![
+                    button(text("Decline").size(13).color(Color::WHITE))
+                        .on_press(Message::DeclineIncomingCall)
+                        .padding(Padding {
+                            top: 8.0,
+                            bottom: 8.0,
+                            left: 20.0,
+                            right: 20.0,
+                        })
+                        .style(solid_style(RED())),
+                    button(
+                        row![
+                            icon("phone", Color::WHITE, 13.0),
+                            text("Accept").size(13).color(Color::WHITE),
+                        ]
+                        .spacing(6)
+                        .align_y(Alignment::Center),
+                    )
+                    .on_press(Message::AcceptIncomingCall)
+                    .padding(Padding {
+                        top: 8.0,
+                        bottom: 8.0,
+                        left: 20.0,
+                        right: 20.0,
+                    })
+                    .style(solid_style(GREEN())),
+                ]
+                .spacing(10),
+            ]
+            .spacing(6)
+            .align_x(Alignment::Center),
+        )
+        .padding(24)
+        .max_width(380.0)
+        .style(|_| container::Style {
+            background: Some(iced::Background::Color(BG_CARD())),
+            border: Border {
+                color: BORDER(),
+                width: 1.0,
+                radius: 14.0.into(),
+            },
+            ..Default::default()
+        });
+
+        container(card)
+            .width(Length::Fill)
             .height(Length::Fill)
+            .center_x(Length::Fill)
+            .center_y(Length::Fill)
+            .style(|_| container::Style {
+                background: Some(iced::Background::Color(alpha(Color::BLACK, 0.55))),
+                ..Default::default()
+            })
             .into()
     }
 

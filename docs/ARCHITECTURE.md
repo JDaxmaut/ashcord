@@ -72,5 +72,6 @@ docs/                          # architecture, decisions
 - Gateway/REST are implemented; voice media uses Songbird (websocket + UDP/RTP/Opus + DAVE E2EE)
   on a dedicated runtime thread, reusing the app gateway for op 4 updates. Guild and DM
   calls share the media path; DMs are signalled with op 13 and use the DM channel id as
-  the voice server id.
+  the voice server id. `CALL_CREATE` / `CALL_UPDATE` / `CALL_DELETE` drive the incoming-call
+  prompt (accept joins, decline posts `call/stop-ringing`).
 - Plugin WASM host API surface should be versioned before third-party plugins.

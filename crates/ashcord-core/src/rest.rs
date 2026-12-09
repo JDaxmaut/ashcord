@@ -524,6 +524,24 @@ impl DiscordRest {
         self.get_json("/users/@me/channels")
     }
 
+    /// Ring the other members of an active private call. An empty body rings
+    /// every recipient (`recipients` defaults to all).
+    pub fn ring_call(&self, channel_id: &str) -> Result<(), String> {
+        self.post_empty(
+            &format!("/channels/{channel_id}/call/ring"),
+            &serde_json::json!({}),
+        )
+    }
+
+    /// Decline/stop ringing an incoming private call for this account
+    /// (`recipients` defaults to the current user).
+    pub fn stop_ringing_call(&self, channel_id: &str) -> Result<(), String> {
+        self.post_empty(
+            &format!("/channels/{channel_id}/call/stop-ringing"),
+            &serde_json::json!({}),
+        )
+    }
+
     /// Send a friend request by Discord username (user accounts only).
     pub fn send_friend_request(&self, username: &str) -> Result<(), String> {
         let body = serde_json::json!({ "username": username });
@@ -673,6 +691,12 @@ pub enum RestCommand {
         content: String,
         file_path: std::path::PathBuf,
     },
+    RingCall {
+        channel_id: String,
+    },
+    StopRingingCall {
+        channel_id: String,
+    },
     LoadFriends,
     LoadDmChannels,
     OpenDm {
@@ -718,6 +742,14 @@ pub enum RestEvent {
     DmChannels(Vec<DiscordChannel>),
     DmOpened(DiscordChannel),
     FriendRequestSent(String),
+    /// A private call started ringing its recipients.
+    CallRang {
+        channel_id: String,
+    },
+    /// Ringing was stopped for this account (declined or cancelled).
+    CallRingStopped {
+        channel_id: String,
+    },
     /// A relationship was accepted/removed; the UI should reload friends.
     RelationshipsChanged,
     Error(String),
@@ -807,6 +839,16 @@ impl RestWorker {
                             Ok(message) => RestEvent::MessageSent(message),
                             Err(e) => RestEvent::Error(e),
                         },
+                        RestCommand::RingCall { channel_id } => match rest.ring_call(&channel_id) {
+                            Ok(()) => RestEvent::CallRang { channel_id },
+                            Err(e) => RestEvent::Error(e),
+                        },
+                        RestCommand::StopRingingCall { channel_id } => {
+                            match rest.stop_ringing_call(&channel_id) {
+                                Ok(()) => RestEvent::CallRingStopped { channel_id },
+                                Err(e) => RestEvent::Error(e),
+                            }
+                        }
                         RestCommand::LoadFriends => match rest.relationships() {
                             Ok(rels) => RestEvent::Friends(rels),
                             Err(e) => RestEvent::Error(e),

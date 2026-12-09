@@ -113,8 +113,8 @@ impl Drop for VoiceEngine {
 /// Sends voice-state updates over the app's main gateway connection.
 struct GatewayShard {
     tx: Sender<GatewayCommand>,
-    /// DM calls are signalled with op 13 by the UI; Songbird must not send a
-    /// guild op 4 for them.
+    /// DM calls are joined with op 4 and no guild id; guild calls name the
+    /// guild. Both go through the same connection.
     dm: Arc<AtomicBool>,
 }
 
@@ -127,19 +127,29 @@ impl VoiceUpdate for GatewayShard {
         self_deaf: bool,
         self_mute: bool,
     ) -> songbird::error::JoinResult<()> {
-        if self.dm.load(Ordering::SeqCst) {
-            return Ok(());
-        }
-        let cmd = match channel_id {
-            Some(channel) => GatewayCommand::JoinVoice {
-                guild_id: Some(guild_id.to_string()),
-                channel_id: channel.to_string(),
-                self_mute,
-                self_deaf,
-            },
-            None => GatewayCommand::LeaveVoice {
-                guild_id: Some(guild_id.to_string()),
-            },
+        let cmd = if self.dm.load(Ordering::SeqCst) {
+            // Private calls: op 4 with `guild_id: null` and the DM channel.
+            match channel_id {
+                Some(channel) => GatewayCommand::JoinVoice {
+                    guild_id: None,
+                    channel_id: channel.to_string(),
+                    self_mute,
+                    self_deaf,
+                },
+                None => GatewayCommand::LeaveVoice { guild_id: None },
+            }
+        } else {
+            match channel_id {
+                Some(channel) => GatewayCommand::JoinVoice {
+                    guild_id: Some(guild_id.to_string()),
+                    channel_id: channel.to_string(),
+                    self_mute,
+                    self_deaf,
+                },
+                None => GatewayCommand::LeaveVoice {
+                    guild_id: Some(guild_id.to_string()),
+                },
+            }
         };
         self.tx
             .send(cmd)
@@ -347,10 +357,10 @@ fn run_voice_loop(
                     let _ = runtime.block_on(previous.leave());
                 }
 
-                // The shard must be told before this `join()` runs: DM calls
-                // are driven by op 13 from the UI, so Songbird must not emit
-                // op 4. Set it after leaving the previous call so a switch
-                // guild <-> DM still sends the old call's op 4.
+                // The shard must be told before this `join()` runs: it emits
+                // op 4, with no guild id for a DM call. Set the mode after
+                // leaving the previous call so a switch guild <-> DM still
+                // leaves the old call correctly.
                 shard_dm.store(is_dm, Ordering::SeqCst);
 
                 let guild = GuildId(guild);

@@ -105,6 +105,13 @@ pub enum GatewayEvent {
         session_id: Option<String>,
         user_id: Option<String>,
     },
+    /// CALL_CREATE / CALL_UPDATE / CALL_DELETE for a private (DM/group) call.
+    /// `ringing` is the set of users Discord is currently ringing; `None`
+    /// means the call was deleted/ended.
+    CallChanged {
+        channel_id: String,
+        ringing: Option<Vec<String>>,
+    },
     PresenceUpdate {
         guild_id: Option<String>,
         user_id: String,
@@ -534,6 +541,36 @@ fn run_connection(
                                     endpoint,
                                     session_id: session.id.clone(),
                                     user_id: session.user_id.clone(),
+                                });
+                            }
+                            "CALL_CREATE" | "CALL_UPDATE" | "CALL_DELETE" => {
+                                let channel_id = v
+                                    .pointer("/d/channel_id")
+                                    .and_then(|x| x.as_str())
+                                    .unwrap_or_default()
+                                    .to_string();
+                                if channel_id.is_empty() {
+                                    continue;
+                                }
+                                let ringing = if t == "CALL_DELETE" {
+                                    None
+                                } else {
+                                    Some(
+                                        v.pointer("/d/ringing")
+                                            .and_then(|x| x.as_array())
+                                            .map(|list| {
+                                                list.iter()
+                                                    .filter_map(|id| {
+                                                        id.as_str().map(|s| s.to_string())
+                                                    })
+                                                    .collect::<Vec<_>>()
+                                            })
+                                            .unwrap_or_default(),
+                                    )
+                                };
+                                let _ = event_tx.send(GatewayEvent::CallChanged {
+                                    channel_id,
+                                    ringing,
                                 });
                             }
                             "PRESENCE_UPDATE" => {
