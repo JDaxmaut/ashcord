@@ -19,6 +19,23 @@ pub struct UiPalette {
 }
 
 impl UiPalette {
+    /// Compile-time default matching the bundled "Ashcord Dark" theme; used to
+    /// initialize the global palette before settings are loaded.
+    pub const DEFAULT: UiPalette = UiPalette {
+        bg: Color::from_rgb(0.094, 0.094, 0.106),
+        bg_alt: Color::from_rgb(0.110, 0.110, 0.125),
+        surface: Color::from_rgb(0.125, 0.125, 0.141),
+        surface_hover: Color::from_rgb(0.149, 0.149, 0.169),
+        text: Color::from_rgb(0.929, 0.929, 0.937),
+        muted_text: Color::from_rgb(0.588, 0.588, 0.616),
+        accent: Color::from_rgb(0.851, 0.467, 0.024),
+        danger: Color::from_rgb(0.937, 0.267, 0.267),
+        success: Color::from_rgb(0.290, 0.871, 0.502),
+        radius: 8.0,
+        spacing: 8.0,
+        font_scale: 1.0,
+    };
+
     pub fn from_theme(theme: &Theme, density: Density) -> Self {
         let t = &theme.tokens;
         let spacing = match density {
@@ -27,15 +44,15 @@ impl UiPalette {
             Density::Comfortable => t.spacing * 1.25,
         };
         Self {
-            bg: color(&t.bg, Color::from_rgb8(30, 31, 34)),
-            bg_alt: color(&t.bg_alt, Color::from_rgb8(43, 45, 49)),
-            surface: color(&t.surface, Color::from_rgb8(49, 51, 56)),
-            surface_hover: color(&t.surface_hover, Color::from_rgb8(58, 61, 68)),
-            text: color(&t.text, Color::from_rgb8(242, 243, 245)),
-            muted_text: color(&t.muted_text, Color::from_rgb8(181, 186, 193)),
-            accent: color(&t.accent, Color::from_rgb8(88, 101, 242)),
-            danger: color(&t.danger, Color::from_rgb8(242, 63, 67)),
-            success: color(&t.success, Color::from_rgb8(35, 165, 90)),
+            bg: color(&t.bg, Self::DEFAULT.bg),
+            bg_alt: color(&t.bg_alt, Self::DEFAULT.bg_alt),
+            surface: color(&t.surface, Self::DEFAULT.surface),
+            surface_hover: color(&t.surface_hover, Self::DEFAULT.surface_hover),
+            text: color(&t.text, Self::DEFAULT.text),
+            muted_text: color(&t.muted_text, Self::DEFAULT.muted_text),
+            accent: color(&t.accent, Self::DEFAULT.accent),
+            danger: color(&t.danger, Self::DEFAULT.danger),
+            success: color(&t.success, Self::DEFAULT.success),
             radius: t.radius,
             spacing,
             font_scale: t.font_scale,
@@ -49,6 +66,18 @@ fn color(hex: &str, fallback: Color) -> Color {
         .unwrap_or(fallback)
 }
 
-pub fn iced_theme(_palette: &UiPalette) -> IcedTheme {
-    IcedTheme::Dark
+/// Build the iced theme from the palette so stock widgets (inputs, pick lists,
+/// sliders, checkboxes, scrollbars, progress bars) follow the selected theme
+/// instead of the hardcoded built-in Dark look.
+pub fn iced_theme(palette: &UiPalette) -> IcedTheme {
+    IcedTheme::custom(
+        "Ashcord".to_string(),
+        iced::theme::Palette {
+            background: palette.bg,
+            text: palette.text,
+            primary: palette.accent,
+            success: palette.success,
+            danger: palette.danger,
+        },
+    )
 }

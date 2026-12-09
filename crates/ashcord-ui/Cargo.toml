@@ -16,6 +16,15 @@ crossbeam-channel.workspace = true
 directories.workspace = true
 notify.workspace = true
 iced.workspace = true
+chrono.workspace = true
+parking_lot.workspace = true
 ashcord-core.workspace = true
 ashcord-media.workspace = true
 ashcord-plugins.workspace = true
+songbird.workspace = true
+tokio.workspace = true
+async-trait = "0.1"
+image = { version = "0.24", default-features = false, features = ["bmp", "png"] }
+
+[target.'cfg(windows)'.dependencies]
+clipboard-win = { version = "5", features = ["std"] }

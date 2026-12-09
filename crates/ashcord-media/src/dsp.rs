@@ -18,6 +18,8 @@ pub struct NoiseSuppressor {
     pending: Vec<f32>,
     /// processed samples waiting to be handed back to keep 1:1 timing
     ready: Vec<f32>,
+    /// previous gate state, used for click-free attack/release ramps
+    gate_open_prev: bool,
 }
 
 impl std::fmt::Debug for NoiseSuppressor {
@@ -36,6 +38,8 @@ impl NoiseSuppressor {
             config: config.clamped(),
             pending: Vec::with_capacity(FRAME_SIZE),
             ready: Vec::with_capacity(FRAME_SIZE),
+            // Start "open" so the very first frame is not faded.
+            gate_open_prev: true,
         }
     }
 
@@ -51,6 +55,7 @@ impl NoiseSuppressor {
         self.state = nnnoiseless::DenoiseState::new();
         self.pending.clear();
         self.ready.clear();
+        self.gate_open_prev = true;
     }
 
     /// Process arbitrary-length mono input.
@@ -92,11 +97,19 @@ impl NoiseSuppressor {
         let rms = rms_dbfs(input);
         let peak = peak_dbfs(input);
         let gate_open = rms >= self.config.gate_dbfs;
+        let was_open = self.gate_open_prev;
+        self.gate_open_prev = gate_open;
 
         if !gate_open {
-            // Hard-ish gate: attenuate to silence but keep metrics.
-            for s in output.iter_mut() {
-                *s = 0.0;
+            // Gate closed: silence, but fade the first ~2 ms after an open->closed
+            // transition so the hard cut does not produce an audible click.
+            const RELEASE: usize = 96;
+            for (i, s) in output.iter_mut().enumerate() {
+                *s = if was_open && i < RELEASE {
+                    input[i] * (1.0 - i as f32 / RELEASE as f32)
+                } else {
+                    0.0
+                };
             }
             return AudioLevel {
                 rms_dbfs: rms,
@@ -108,6 +121,9 @@ impl NoiseSuppressor {
 
         if !self.config.enabled {
             output.copy_from_slice(input);
+            if !was_open {
+                fade_in(output);
+            }
             let vad = estimate_vad(input);
             return AudioLevel {
                 rms_dbfs: rms,
@@ -133,6 +149,9 @@ impl NoiseSuppressor {
             let dry = input[i];
             output[i] = dry + (den - dry) * strength;
         }
+        if !was_open {
+            fade_in(output);
+        }
 
         AudioLevel {
             rms_dbfs: rms,
@@ -140,6 +159,14 @@ impl NoiseSuppressor {
             vad_probability: vad,
             gate_open: true,
         }
+    }
+}
+
+/// ~2 ms attack ramp applied when the gate re-opens, avoiding a hard step.
+fn fade_in(output: &mut [f32]) {
+    const ATTACK: usize = 96;
+    for (i, s) in output.iter_mut().enumerate().take(ATTACK) {
+        *s *= i as f32 / ATTACK as f32;
     }
 }
 

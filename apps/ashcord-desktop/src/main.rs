@@ -6,6 +6,7 @@ pub fn main() -> iced::Result {
         .init();
 
     iced::application(AshcordApp::title, AshcordApp::update, AshcordApp::view)
+        .theme(AshcordApp::theme)
         .subscription(AshcordApp::subscription)
         .window_size((1280.0, 780.0))
         .run_with(AshcordApp::new)

@@ -1,17 +1,22 @@
-//! Minimal Discord REST client + background worker for the MVP.
+//! Discord REST client + background worker.
 //!
 //! Scope: user identity (implicit via token), guilds, guild channels, recent
-//! channel messages, and sending messages. Gateway/WebSocket real-time updates
-//! and voice are the next step.
+//! channel messages, sending/editing/deleting messages, typing, friends and DMs.
+//!
+//! Robustness: 429 responses are retried using Discord's `retry_after`, buckets
+//! that report `X-RateLimit-Remaining: 0` are paused until reset, and transient
+//! 5xx responses get a short retry.
 //!
 //! Security: the token is held in memory and sent only to discord.com over TLS.
 //! It is never logged by this module.
 
 use crossbeam_channel::{Receiver, Sender};
+use parking_lot::Mutex;
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 const API_BASE: &str = "https://discord.com/api/v10";
 const USER_AGENT: &str =
@@ -74,6 +79,8 @@ pub struct DiscordChannel {
     pub position: i32,
     #[serde(default)]
     pub parent_id: Option<String>,
+    #[serde(default)]
+    pub topic: Option<String>,
     #[serde(default)]
     pub recipients: Vec<DiscordUser>,
     #[serde(default)]
@@ -198,6 +205,8 @@ pub struct DiscordMessage {
     pub content: String,
     #[serde(default)]
     pub timestamp: String,
+    #[serde(default)]
+    pub edited_timestamp: Option<String>,
     pub author: DiscordUser,
     #[serde(default)]
     pub attachments: Vec<DiscordAttachment>,
@@ -206,6 +215,8 @@ pub struct DiscordMessage {
 pub struct DiscordRest {
     token: String,
     client: reqwest::blocking::Client,
+    /// Per-bucket "do not send before" deadlines, learned from rate-limit headers.
+    bucket_pause: Mutex<HashMap<String, Instant>>,
 }
 
 impl DiscordRest {
@@ -219,18 +230,119 @@ impl DiscordRest {
             .timeout(Duration::from_secs(25))
             .build()
             .map_err(|e| format!("HTTP client error: {e}"))?;
-        Ok(Self { token, client })
+        Ok(Self {
+            token,
+            client,
+            bucket_pause: Mutex::new(HashMap::new()),
+        })
+    }
+
+    /// Rate-limit bucket key: path up to the major parameter (channel/guild/webhook id).
+    fn bucket_key(path: &str) -> String {
+        let mut parts = path.trim_start_matches('/').split('/');
+        let a = parts.next().unwrap_or("");
+        let b = parts.next().unwrap_or("");
+        format!("{a}/{b}")
+    }
+
+    fn wait_for_bucket(&self, path: &str) {
+        let key = Self::bucket_key(path);
+        loop {
+            let until = self.bucket_pause.lock().get(&key).copied();
+            match until {
+                Some(t) if t > Instant::now() => {
+                    let wait = (t - Instant::now()).min(Duration::from_secs(30));
+                    thread::sleep(wait);
+                }
+                _ => break,
+            }
+        }
+    }
+
+    fn note_rate_headers(&self, path: &str, headers: &reqwest::header::HeaderMap) {
+        let remaining = headers
+            .get("x-ratelimit-remaining")
+            .and_then(|v| v.to_str().ok())
+            .and_then(|v| v.parse::<u32>().ok());
+        if remaining == Some(0) {
+            let reset_after = headers
+                .get("x-ratelimit-reset-after")
+                .and_then(|v| v.to_str().ok())
+                .and_then(|v| v.parse::<f64>().ok())
+                .unwrap_or(1.0);
+            let deadline = Instant::now() + Duration::from_secs_f64(reset_after.min(30.0) + 0.25);
+            self.bucket_pause
+                .lock()
+                .insert(Self::bucket_key(path), deadline);
+        }
+    }
+
+    /// Send a request with 429 retry (honoring `retry_after`) and transient 5xx retry.
+    fn request(
+        &self,
+        method: reqwest::Method,
+        path: &str,
+        body: Option<&serde_json::Value>,
+    ) -> Result<reqwest::blocking::Response, String> {
+        let url = format!("{API_BASE}{path}");
+        let mut attempt = 0u32;
+        loop {
+            self.wait_for_bucket(path);
+            let mut req = self
+                .client
+                .request(method.clone(), &url)
+                .header(reqwest::header::AUTHORIZATION, &self.token)
+                .header(reqwest::header::ACCEPT, "application/json");
+            if let Some(body) = body {
+                req = req.json(body);
+            } else if matches!(
+                method,
+                reqwest::Method::POST | reqwest::Method::PUT | reqwest::Method::PATCH
+            ) {
+                req = req
+                    .header(reqwest::header::CONTENT_TYPE, "application/json")
+                    .body("{}");
+            }
+            let resp = req
+                .send()
+                .map_err(|e| format!("{} {path} failed: {e}", method))?;
+            let status = resp.status();
+            self.note_rate_headers(path, resp.headers());
+
+            if status == reqwest::StatusCode::TOO_MANY_REQUESTS && attempt < 5 {
+                let retry_after = resp
+                    .headers()
+                    .get("retry-after")
+                    .and_then(|v| v.to_str().ok())
+                    .and_then(|v| v.parse::<f64>().ok())
+                    .or_else(|| {
+                        resp.json::<serde_json::Value>()
+                            .ok()
+                            .and_then(|v| v.get("retry_after").and_then(|r| r.as_f64()))
+                    })
+                    .unwrap_or(1.0);
+                if retry_after > 60.0 {
+                    return Err(format!(
+                        "Rate limited on {path} for {retry_after:.0}s; try again later."
+                    ));
+                }
+                attempt += 1;
+                thread::sleep(Duration::from_secs_f64(retry_after.max(0.25) + 0.1));
+                continue;
+            }
+
+            if matches!(status.as_u16(), 500 | 502 | 503 | 504) && attempt < 2 {
+                attempt += 1;
+                thread::sleep(Duration::from_millis(700 * u64::from(attempt)));
+                continue;
+            }
+
+            return Ok(resp);
+        }
     }
 
     fn get_json<T: DeserializeOwned>(&self, path: &str) -> Result<T, String> {
-        let url = format!("{API_BASE}{path}");
-        let resp = self
-            .client
-            .get(&url)
-            .header(reqwest::header::AUTHORIZATION, &self.token)
-            .header(reqwest::header::ACCEPT, "application/json")
-            .send()
-            .map_err(|e| format!("GET {path} failed: {e}"))?;
+        let resp = self.request(reqwest::Method::GET, path, None)?;
         parse_response(resp, path)
     }
 
@@ -239,29 +351,22 @@ impl DiscordRest {
         path: &str,
         body: &serde_json::Value,
     ) -> Result<T, String> {
-        let url = format!("{API_BASE}{path}");
-        let resp = self
-            .client
-            .post(&url)
-            .header(reqwest::header::AUTHORIZATION, &self.token)
-            .header(reqwest::header::ACCEPT, "application/json")
-            .json(body)
-            .send()
-            .map_err(|e| format!("POST {path} failed: {e}"))?;
+        let resp = self.request(reqwest::Method::POST, path, Some(body))?;
+        parse_response(resp, path)
+    }
+
+    fn patch_json<T: DeserializeOwned>(
+        &self,
+        path: &str,
+        body: &serde_json::Value,
+    ) -> Result<T, String> {
+        let resp = self.request(reqwest::Method::PATCH, path, Some(body))?;
         parse_response(resp, path)
     }
 
     /// POST a JSON body where Discord answers `204 No Content`.
     fn post_empty(&self, path: &str, body: &serde_json::Value) -> Result<(), String> {
-        let url = format!("{API_BASE}{path}");
-        let resp = self
-            .client
-            .post(&url)
-            .header(reqwest::header::AUTHORIZATION, &self.token)
-            .header(reqwest::header::ACCEPT, "application/json")
-            .json(body)
-            .send()
-            .map_err(|e| format!("POST {path} failed: {e}"))?;
+        let resp = self.request(reqwest::Method::POST, path, Some(body))?;
         empty_response(resp, path)
     }
 
@@ -272,7 +377,7 @@ impl DiscordRest {
     pub fn channels(&self, guild_id: &str) -> Result<Vec<DiscordChannel>, String> {
         let mut channels: Vec<DiscordChannel> =
             self.get_json(&format!("/guilds/{guild_id}/channels"))?;
-        channels.sort_by_key(|c| (c.kind == 4, c.position, c.id.clone()));
+        sort_channels_discord_order(&mut channels);
         Ok(channels)
     }
 
@@ -290,6 +395,41 @@ impl DiscordRest {
         self.post_json(&format!("/channels/{channel_id}/messages"), &body)
     }
 
+    pub fn edit_message(
+        &self,
+        channel_id: &str,
+        message_id: &str,
+        content: &str,
+    ) -> Result<DiscordMessage, String> {
+        let body = serde_json::json!({ "content": content });
+        self.patch_json(
+            &format!("/channels/{channel_id}/messages/{message_id}"),
+            &body,
+        )
+    }
+
+    pub fn delete_message(&self, channel_id: &str, message_id: &str) -> Result<(), String> {
+        let resp = self.request(
+            reqwest::Method::DELETE,
+            &format!("/channels/{channel_id}/messages/{message_id}"),
+            None,
+        )?;
+        empty_response(
+            resp,
+            &format!("/channels/{channel_id}/messages/{message_id}"),
+        )
+    }
+
+    /// Fire-and-forget typing indicator (Discord answers 204; lasts ~10s).
+    pub fn typing(&self, channel_id: &str) -> Result<(), String> {
+        let resp = self.request(
+            reqwest::Method::POST,
+            &format!("/channels/{channel_id}/typing"),
+            None,
+        )?;
+        empty_response(resp, &format!("/channels/{channel_id}/typing"))
+    }
+
     pub fn send_message_with_file(
         &self,
         channel_id: &str,
@@ -302,23 +442,42 @@ impl DiscordRest {
             .unwrap_or("upload.bin")
             .to_string();
         let bytes = std::fs::read(file_path).map_err(|e| format!("Failed to read file: {e}"))?;
-        let part = reqwest::blocking::multipart::Part::bytes(bytes).file_name(file_name);
-        let form = reqwest::blocking::multipart::Form::new()
-            .text(
-                "payload_json",
-                serde_json::json!({"content": content, "tts": false}).to_string(),
-            )
-            .part("files[0]", part);
+        let path = format!("/channels/{channel_id}/messages");
+        let url = format!("{API_BASE}{path}");
+        let payload = serde_json::json!({"content": content, "tts": false}).to_string();
 
-        let url = format!("{API_BASE}/channels/{channel_id}/messages");
-        let resp = self
-            .client
-            .post(&url)
-            .header(reqwest::header::AUTHORIZATION, &self.token)
-            .multipart(form)
-            .send()
-            .map_err(|e| format!("POST /channels/{channel_id}/messages (upload) failed: {e}"))?;
-        parse_response(resp, &format!("/channels/{channel_id}/messages"))
+        let mut attempt = 0u32;
+        loop {
+            self.wait_for_bucket(&path);
+            let part = reqwest::blocking::multipart::Part::bytes(bytes.clone())
+                .file_name(file_name.clone());
+            let form = reqwest::blocking::multipart::Form::new()
+                .text("payload_json", payload.clone())
+                .part("files[0]", part);
+            let resp = self
+                .client
+                .post(&url)
+                .header(reqwest::header::AUTHORIZATION, &self.token)
+                .multipart(form)
+                .send()
+                .map_err(|e| format!("POST {path} (upload) failed: {e}"))?;
+            let status = resp.status();
+            self.note_rate_headers(&path, resp.headers());
+            if status == reqwest::StatusCode::TOO_MANY_REQUESTS && attempt < 3 {
+                let retry_after = resp
+                    .json::<serde_json::Value>()
+                    .ok()
+                    .and_then(|v| v.get("retry_after").and_then(|r| r.as_f64()))
+                    .unwrap_or(1.0);
+                if retry_after > 60.0 {
+                    return Err(format!("Rate limited on {path}; try again later."));
+                }
+                attempt += 1;
+                thread::sleep(Duration::from_secs_f64(retry_after.max(0.25) + 0.1));
+                continue;
+            }
+            return parse_response(resp, &path);
+        }
     }
 
     pub fn guild_members(
@@ -346,31 +505,13 @@ impl DiscordRest {
 
     /// Remove a friend, cancel an outgoing request, or unblock a user.
     pub fn remove_relationship(&self, user_id: &str) -> Result<(), String> {
-        self.delete_empty(&format!("/users/@me/relationships/{user_id}"))
+        let path = format!("/users/@me/relationships/{user_id}");
+        let resp = self.request(reqwest::Method::DELETE, &path, None)?;
+        empty_response(resp, &path)
     }
 
     fn put_empty(&self, path: &str) -> Result<(), String> {
-        let url = format!("{API_BASE}{path}");
-        let resp = self
-            .client
-            .put(&url)
-            .header(reqwest::header::AUTHORIZATION, &self.token)
-            .header(reqwest::header::ACCEPT, "application/json")
-            .header(reqwest::header::CONTENT_LENGTH, "0")
-            .send()
-            .map_err(|e| format!("PUT {path} failed: {e}"))?;
-        empty_response(resp, path)
-    }
-
-    fn delete_empty(&self, path: &str) -> Result<(), String> {
-        let url = format!("{API_BASE}{path}");
-        let resp = self
-            .client
-            .delete(&url)
-            .header(reqwest::header::AUTHORIZATION, &self.token)
-            .header(reqwest::header::ACCEPT, "application/json")
-            .send()
-            .map_err(|e| format!("DELETE {path} failed: {e}"))?;
+        let resp = self.request(reqwest::Method::PUT, path, None)?;
         empty_response(resp, path)
     }
 
@@ -388,6 +529,40 @@ impl DiscordRest {
         let body = serde_json::json!({ "username": username });
         self.post_empty("/users/@me/relationships", &body)
     }
+}
+
+/// Discord orders channels by (parent category position, channel position).
+/// Uncategorized channels come first. The old sort put categories last and
+/// interleaved channels from different categories by raw position.
+pub fn sort_channels_discord_order(channels: &mut [DiscordChannel]) {
+    // Categories first, in their own position order; remember that order so all
+    // children of a category stay directly below it.
+    let mut categories: Vec<(i32, String)> = channels
+        .iter()
+        .filter(|c| c.is_category())
+        .map(|c| (c.position, c.id.clone()))
+        .collect();
+    categories.sort();
+    let cat_rank: HashMap<String, usize> = categories
+        .into_iter()
+        .enumerate()
+        .map(|(rank, (_, id))| (id, rank))
+        .collect();
+
+    channels.sort_by_key(|c| {
+        let parent_rank = c.parent_id.as_ref().and_then(|p| cat_rank.get(p).copied());
+        match parent_rank {
+            // A channel whose parent is a known category.
+            Some(rank) => (1u8, rank, 1u8, c.position, c.id.clone()),
+            // The category row itself.
+            None if c.is_category() => {
+                let rank = cat_rank.get(&c.id).copied().unwrap_or(usize::MAX);
+                (1, rank, 0, c.position, c.id.clone())
+            }
+            // Uncategorized channels (or a stale parent id) come first.
+            None => (0, 0, 0, c.position, c.id.clone()),
+        }
+    });
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -481,6 +656,18 @@ pub enum RestCommand {
         channel_id: String,
         content: String,
     },
+    EditMessage {
+        channel_id: String,
+        message_id: String,
+        content: String,
+    },
+    DeleteMessage {
+        channel_id: String,
+        message_id: String,
+    },
+    SendTyping {
+        channel_id: String,
+    },
     SendMessageWithFile {
         channel_id: String,
         content: String,
@@ -522,6 +709,11 @@ pub enum RestEvent {
         messages: Vec<DiscordMessage>,
     },
     MessageSent(DiscordMessage),
+    MessageEdited(DiscordMessage),
+    MessageDeleted {
+        channel_id: String,
+        message_id: String,
+    },
     Friends(Vec<DiscordRelationship>),
     DmChannels(Vec<DiscordChannel>),
     DmOpened(DiscordChannel),
@@ -582,6 +774,31 @@ impl RestWorker {
                             Ok(message) => RestEvent::MessageSent(message),
                             Err(e) => RestEvent::Error(e),
                         },
+                        RestCommand::EditMessage {
+                            channel_id,
+                            message_id,
+                            content,
+                        } => match rest.edit_message(&channel_id, &message_id, &content) {
+                            Ok(message) => RestEvent::MessageEdited(message),
+                            Err(e) => RestEvent::Error(e),
+                        },
+                        RestCommand::DeleteMessage {
+                            channel_id,
+                            message_id,
+                        } => match rest.delete_message(&channel_id, &message_id) {
+                            Ok(()) => RestEvent::MessageDeleted {
+                                channel_id,
+                                message_id,
+                            },
+                            Err(e) => RestEvent::Error(e),
+                        },
+                        RestCommand::SendTyping { channel_id } => {
+                            // Typing is best-effort; do not surface errors as toasts.
+                            match rest.typing(&channel_id) {
+                                Ok(()) => continue,
+                                Err(_) => continue,
+                            }
+                        }
                         RestCommand::SendMessageWithFile {
                             channel_id,
                             content,
@@ -656,20 +873,51 @@ mod tests {
         assert!(DiscordRest::new("  ").is_err());
     }
 
-    #[test]
-    fn channel_classification() {
-        let text = DiscordChannel {
-            id: "1".into(),
-            name: Some("general".into()),
-            kind: 0,
-            position: 0,
-            parent_id: None,
+    fn channel(id: &str, kind: u8, position: i32, parent: Option<&str>) -> DiscordChannel {
+        DiscordChannel {
+            id: id.into(),
+            name: Some(format!("ch-{id}")),
+            kind,
+            position,
+            parent_id: parent.map(|p| p.into()),
+            topic: None,
             recipients: Vec::new(),
             last_message_id: None,
-        };
+        }
+    }
+
+    #[test]
+    fn channel_classification() {
+        let text = channel("1", 0, 0, None);
         assert!(text.is_text());
         assert!(!text.is_voice());
         assert!(!text.is_category());
-        assert_eq!(text.display_name(), "general");
+        assert_eq!(text.display_name(), "ch-1");
+    }
+
+    #[test]
+    fn channels_grouped_by_category_position() {
+        // Category B (pos 0) contains channel "b1" (pos 5); category A (pos 1)
+        // contains "a1" (pos 0). Uncategorized "u" sits on top. The old sort
+        // interleaved a1 before b1 because it ignored the parent category.
+        let mut channels = vec![
+            channel("a1", 0, 0, Some("catA")),
+            channel("catA", 4, 1, None),
+            channel("b1", 0, 5, Some("catB")),
+            channel("catB", 4, 0, None),
+            channel("u", 0, 9, None),
+        ];
+        sort_channels_discord_order(&mut channels);
+        let ids: Vec<&str> = channels.iter().map(|c| c.id.as_str()).collect();
+        assert_eq!(ids, ["u", "catB", "b1", "catA", "a1"]);
+    }
+
+    #[test]
+    fn bucket_key_uses_major_parameter() {
+        assert_eq!(
+            DiscordRest::bucket_key("/channels/123/messages/456"),
+            "channels/123"
+        );
+        assert_eq!(DiscordRest::bucket_key("/guilds/9/members"), "guilds/9");
     }
 }

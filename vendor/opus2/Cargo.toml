@@ -1,0 +1,35 @@
+[package]
+name = "opus2"
+version = "0.4.0"
+edition = "2021"
+license = "MIT OR Apache-2.0"
+description = "Safe Rust bindings for Opus (patched to default to the pure-Rust mousiki backend)"
+repository = "https://github.com/cijiugechu/opus2"
+publish = false
+
+# This is a local copy of `opus2` 0.4.0 whose default backend is `mousiki`.
+#
+# Upstream defaults to `libopus_sys`, which compiles a vendored C libopus with
+# CMake. Ashcord builds on machines without CMake/MSVC C tooling, so we use the
+# pure-Rust Opus backend instead. Songbird depends on `opus2` without disabling
+# default features, so a `[patch.crates-io]` entry is the only way to swap the
+# backend. The crate code itself is unmodified upstream source; only this
+# manifest differs.
+
+[features]
+default = ["backend-mousiki"]
+backend-mousiki = ["dep:mousiki"]
+# Declared so upstream `cfg(feature = ...)` checks stay meaningful even though
+# this vendored build only ships the pure-Rust backend.
+backend-libopus = []
+static = []
+dynamic = []
+bundled = []
+
+[dependencies.mousiki]
+version = "0.2.1"
+optional = true
+
+[lib]
+name = "opus2"
+path = "src/lib.rs"

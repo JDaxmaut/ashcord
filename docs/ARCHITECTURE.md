@@ -69,6 +69,6 @@ docs/                          # architecture, decisions
 6. `cargo check --workspace` and `cargo clippy --workspace` pass.
 
 ## Risks / next steps
-- Full Discord gateway/REST/voice WebRTC is a large follow-up; MVP builds the correct seams.
-- Real WebRTC + DAVE/E2EE voice requires dedicated integration (reference: oxidcord/RustCord voice crates).
+- Gateway/REST are implemented; voice media uses Songbird (websocket + UDP/RTP/Opus + DAVE E2EE)
+  on a dedicated runtime thread, reusing the app gateway for op 4 updates. DM call media is next.
 - Plugin WASM host API surface should be versioned before third-party plugins.

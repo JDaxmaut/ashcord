@@ -201,7 +201,7 @@ fn copy_dir_recursive(src: &Path, dst: &Path) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{PluginKind, PluginPermissions};
+    use crate::PluginKind;
 
     #[test]
     fn scans_and_enables_plugin() {

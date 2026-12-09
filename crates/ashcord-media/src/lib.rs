@@ -77,6 +77,23 @@ pub enum MediaCommand {
     SetOutputDevice(Option<String>),
     /// Ask the audio thread to enumerate available devices.
     EnumerateDevices,
+    /// Capture gain multiplier (0.0..=2.0, 1.0 = unity). Applied before DSP
+    /// and to the mic-test loopback so the input volume slider actually works.
+    SetInputGain(f32),
+    /// Playback gain multiplier (0.0..=1.0) for the mic-test loopback.
+    SetOutputGain(f32),
+    /// Enable/disable forwarding of the processed microphone signal to the
+    /// voice transport (Discord calls).
+    SetVoiceCapture(bool),
+    /// Mute/unmute incoming call audio locally.
+    SetVoiceDeafened(bool),
+    /// Queue decoded remote call audio (interleaved stereo) for playback.
+    PlayRemoteAudio {
+        samples: Vec<f32>,
+        sample_rate: u32,
+    },
+    /// Drop anything still buffered for call playback (e.g. after leaving).
+    ClearRemoteAudio,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -100,6 +117,9 @@ pub enum MediaEvent {
 
 /// Label used by the UI for the "no explicit device" entry.
 pub const DEFAULT_DEVICE_LABEL: &str = "System default (auto)";
+
+/// Sample rate used between the UI, the audio engine, and the voice transport.
+pub const VOICE_SAMPLE_RATE: u32 = 48_000;
 
 /// Enumerate capture device names (best effort, deduplicated).
 pub fn list_input_devices() -> Vec<String> {
