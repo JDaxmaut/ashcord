@@ -23,20 +23,23 @@ use songbird::{
 };
 use std::io::{self, Read, Seek, SeekFrom};
 use std::num::NonZeroU64;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::thread;
 use std::time::Duration;
 
 /// Commands sent from the UI thread into the voice runtime.
 pub enum VoiceCommand {
-    /// Join a guild voice channel. `channel_id`/`guild_id`/`user_id` are
-    /// Discord snowflakes as strings.
+    /// Join a voice channel. `channel_id`/`guild_id`/`user_id` are
+    /// Discord snowflakes as strings. For DM calls `guild_id` is the DM channel
+    /// id (that is how Discord addresses the voice server for a private call).
     Join {
         guild_id: String,
         channel_id: String,
         user_id: String,
         self_mute: bool,
         self_deaf: bool,
+        is_dm: bool,
     },
     /// `VOICE_STATE_UPDATE` for our own user (session id + current channel).
     SelfState {
@@ -110,6 +113,9 @@ impl Drop for VoiceEngine {
 /// Sends voice-state updates over the app's main gateway connection.
 struct GatewayShard {
     tx: Sender<GatewayCommand>,
+    /// DM calls are signalled with op 13 by the UI; Songbird must not send a
+    /// guild op 4 for them.
+    dm: Arc<AtomicBool>,
 }
 
 #[async_trait::async_trait]
@@ -121,6 +127,9 @@ impl VoiceUpdate for GatewayShard {
         self_deaf: bool,
         self_mute: bool,
     ) -> songbird::error::JoinResult<()> {
+        if self.dm.load(Ordering::SeqCst) {
+            return Ok(());
+        }
         let cmd = match channel_id {
             Some(channel) => GatewayCommand::JoinVoice {
                 guild_id: Some(guild_id.to_string()),
@@ -299,7 +308,11 @@ fn run_voice_loop(
         }
     };
 
-    let shard: Arc<dyn VoiceUpdate + Send + Sync> = Arc::new(GatewayShard { tx: gateway_tx });
+    let shard_dm = Arc::new(AtomicBool::new(false));
+    let shard: Arc<dyn VoiceUpdate + Send + Sync> = Arc::new(GatewayShard {
+        tx: gateway_tx,
+        dm: shard_dm.clone(),
+    });
 
     let mut call: Option<Call> = None;
 
@@ -317,6 +330,7 @@ fn run_voice_loop(
                 user_id,
                 self_mute,
                 self_deaf,
+                is_dm,
             } => {
                 let (Some(guild), Some(channel), Some(user)) = (
                     parse_id(&guild_id),
@@ -332,6 +346,12 @@ fn run_voice_loop(
                 if let Some(mut previous) = call.take() {
                     let _ = runtime.block_on(previous.leave());
                 }
+
+                // The shard must be told before this `join()` runs: DM calls
+                // are driven by op 13 from the UI, so Songbird must not emit
+                // op 4. Set it after leaving the previous call so a switch
+                // guild <-> DM still sends the old call's op 4.
+                shard_dm.store(is_dm, Ordering::SeqCst);
 
                 let guild = GuildId(guild);
                 let channel = ChannelId(channel);

@@ -1593,33 +1593,45 @@ impl AshcordApp {
             started: std::time::Instant::now(),
             is_dm,
         });
-        if is_dm {
-            // DMs are not guild voice channels: use CALL_CONNECT (op 13).
-            if let Some(gw) = &self.gateway {
-                let _ = gw.send(GatewayCommand::CallConnect {
-                    channel_id: Some(channel_id.clone()),
-                });
-            }
-        } else if let Some(voice) = &self.voice {
+        if let Some(voice) = &self.voice {
             let user_id = self.current_user_id.clone().unwrap_or_default();
-            if let Some(guild_id) = guild_id.clone() {
+            let voice_guild = if is_dm {
+                channel_id.clone()
+            } else {
+                guild_id.clone().unwrap_or_default()
+            };
+            if !voice_guild.is_empty() && !user_id.is_empty() {
                 let _ = voice.send(VoiceCommand::Join {
-                    guild_id,
+                    guild_id: voice_guild,
                     channel_id: channel_id.clone(),
                     user_id,
                     self_mute: self.mic_muted,
                     self_deaf: self.deafened,
+                    is_dm,
                 });
             }
-        } else if let Some(gw) = &self.gateway {
-            // No voice runtime (e.g. tokenless build): fall back to just
-            // announcing the state so other clients see us join.
-            let _ = gw.send(GatewayCommand::JoinVoice {
-                guild_id,
-                channel_id,
-                self_mute: self.mic_muted,
-                self_deaf: self.deafened,
-            });
+            if is_dm {
+                // DMs use CALL_CONNECT (op 13); the voice server then addresses
+                // the call by the DM channel id. Send it after the runtime has
+                // created the call so the follow-up VOICE_SERVER_UPDATE cannot
+                // race ahead of it.
+                if let Some(gw) = &self.gateway {
+                    let _ = gw.send(GatewayCommand::CallConnect {
+                        channel_id: Some(channel_id.clone()),
+                    });
+                }
+            }
+        } else if !is_dm {
+            if let Some(gw) = &self.gateway {
+                // No voice runtime (e.g. tokenless build): fall back to just
+                // announcing the state so other clients see us join.
+                let _ = gw.send(GatewayCommand::JoinVoice {
+                    guild_id,
+                    channel_id,
+                    self_mute: self.mic_muted,
+                    self_deaf: self.deafened,
+                });
+            }
         }
         // Capture mic for metering/voice activity, but never loop it back to the
         // speakers: hearing yourself in a call is wrong and causes distortion.
@@ -1629,7 +1641,7 @@ impl AshcordApp {
             .send(MediaCommand::SetVoiceDeafened(self.deafened));
         let _ = self
             .audio
-            .send(MediaCommand::SetVoiceCapture(!self.mic_muted && !is_dm));
+            .send(MediaCommand::SetVoiceCapture(!self.mic_muted));
         if let Err(e) = self.audio.send(MediaCommand::StartInput) {
             self.last_error = Some(e.to_string());
         } else {
@@ -1643,12 +1655,15 @@ impl AshcordApp {
                 if let Some(gw) = &self.gateway {
                     let _ = gw.send(GatewayCommand::CallConnect { channel_id: None });
                 }
-            } else if let Some(voice) = &self.voice {
+            }
+            if let Some(voice) = &self.voice {
                 let _ = voice.send(VoiceCommand::Leave);
-            } else if let Some(gw) = &self.gateway {
-                let _ = gw.send(GatewayCommand::LeaveVoice {
-                    guild_id: call.guild_id.clone(),
-                });
+            } else if !call.is_dm {
+                if let Some(gw) = &self.gateway {
+                    let _ = gw.send(GatewayCommand::LeaveVoice {
+                        guild_id: call.guild_id.clone(),
+                    });
+                }
             }
             self.rest_status = format!("Left call: {}", call.title);
         }
@@ -1689,7 +1704,22 @@ impl AshcordApp {
         let Some(call) = &self.call else {
             return;
         };
+        // Local audio state always applies, including DM calls.
+        let _ = self
+            .audio
+            .send(MediaCommand::SetVoiceCapture(!self.mic_muted));
+        let _ = self
+            .audio
+            .send(MediaCommand::SetVoiceDeafened(self.deafened));
         if call.is_dm {
+            // DM calls have no guild op 4; Songbird applies mute/deafen to the
+            // driver through the voice runtime only.
+            if let Some(voice) = &self.voice {
+                let _ = voice.send(VoiceCommand::SetMute {
+                    mute: self.mic_muted,
+                    deafen: self.deafened,
+                });
+            }
             return;
         }
         if let Some(voice) = &self.voice {
@@ -1705,12 +1735,6 @@ impl AshcordApp {
                 self_deaf: self.deafened,
             });
         }
-        let _ = self
-            .audio
-            .send(MediaCommand::SetVoiceCapture(!self.mic_muted));
-        let _ = self
-            .audio
-            .send(MediaCommand::SetVoiceDeafened(self.deafened));
     }
 
     fn handle_voice_event(&mut self, event: VoiceEvent) {
