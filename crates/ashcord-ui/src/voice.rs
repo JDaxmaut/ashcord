@@ -84,7 +84,18 @@ impl VoiceEngine {
         let (event_tx, event_rx) = crossbeam_channel::unbounded();
         let handle = thread::Builder::new()
             .name("ashcord-voice".into())
-            .spawn(move || run_voice_loop(mic_rx, audio_tx, gateway_tx, cmd_rx, event_tx))
+            .spawn(move || {
+                let panic_events = event_tx.clone();
+                let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    run_voice_loop(mic_rx, audio_tx, gateway_tx, cmd_rx, event_tx);
+                }));
+                if outcome.is_err() {
+                    // A dead voice thread must not look like a healthy call.
+                    let _ = panic_events.send(VoiceEvent::Error(
+                        "voice runtime crashed; see logs".to_string(),
+                    ));
+                }
+            })
             .ok();
         Self {
             cmd_tx,
@@ -299,6 +310,59 @@ fn parse_id(value: &str) -> Option<NonZeroU64> {
     value.parse::<u64>().ok().and_then(NonZeroU64::new)
 }
 
+/// Construct a Songbird `Call` with the mic source and lifecycle handlers.
+///
+/// Songbird's driver spawns Tokio tasks (event processor, mixer, connection
+/// driver) while `Call::from_config` runs. That must happen inside a Tokio
+/// runtime context; otherwise the voice thread panics with "there is no
+/// reactor running" and no op-4/voice websocket is ever created.
+fn build_call(
+    runtime: &tokio::runtime::Runtime,
+    guild: GuildId,
+    user: UserId,
+    shard: Arc<dyn VoiceUpdate + Send + Sync>,
+    mic_rx: &Receiver<Vec<f32>>,
+    audio_tx: &Sender<MediaCommand>,
+    event_tx: &Sender<VoiceEvent>,
+) -> Call {
+    let mut config = Config::default();
+    config.decode_mode = DecodeMode::Decode(DecodeConfig::default());
+
+    let _guard = runtime.enter();
+    let mut call = Call::from_config(guild, Shard::Generic(shard), user, config);
+    call.add_global_event(
+        Event::Core(CoreEvent::VoiceTick),
+        AudioSink {
+            audio: audio_tx.clone(),
+        },
+    );
+    call.add_global_event(
+        Event::Core(CoreEvent::DriverConnect),
+        Lifecycle {
+            events: event_tx.clone(),
+        },
+    );
+    call.add_global_event(
+        Event::Core(CoreEvent::DriverReconnect),
+        Lifecycle {
+            events: event_tx.clone(),
+        },
+    );
+    call.add_global_event(
+        Event::Core(CoreEvent::DriverDisconnect),
+        Lifecycle {
+            events: event_tx.clone(),
+        },
+    );
+
+    call.play_input(Input::from(RawAdapter::new(
+        MicSource::new(mic_rx.clone()),
+        VOICE_SAMPLE_RATE,
+        1,
+    )));
+    call
+}
+
 fn run_voice_loop(
     mic_rx: Receiver<Vec<f32>>,
     audio_tx: Sender<MediaCommand>,
@@ -367,42 +431,15 @@ fn run_voice_loop(
                 let channel = ChannelId(channel);
                 let user = UserId(user);
 
-                let mut config = Config::default();
-                config.decode_mode = DecodeMode::Decode(DecodeConfig::default());
-
-                let mut new_call =
-                    Call::from_config(guild, Shard::Generic(shard.clone()), user, config);
-                new_call.add_global_event(
-                    Event::Core(CoreEvent::VoiceTick),
-                    AudioSink {
-                        audio: audio_tx.clone(),
-                    },
+                let mut new_call = build_call(
+                    &runtime,
+                    guild,
+                    user,
+                    shard.clone(),
+                    &mic_rx,
+                    &audio_tx,
+                    &event_tx,
                 );
-                new_call.add_global_event(
-                    Event::Core(CoreEvent::DriverConnect),
-                    Lifecycle {
-                        events: event_tx.clone(),
-                    },
-                );
-                new_call.add_global_event(
-                    Event::Core(CoreEvent::DriverReconnect),
-                    Lifecycle {
-                        events: event_tx.clone(),
-                    },
-                );
-                new_call.add_global_event(
-                    Event::Core(CoreEvent::DriverDisconnect),
-                    Lifecycle {
-                        events: event_tx.clone(),
-                    },
-                );
-
-                let input = Input::from(RawAdapter::new(
-                    MicSource::new(mic_rx.clone()),
-                    VOICE_SAMPLE_RATE,
-                    1,
-                ));
-                new_call.play_input(input);
 
                 let _ = audio_tx.send(MediaCommand::ClearRemoteAudio);
                 let _ = audio_tx.send(MediaCommand::SetVoiceDeafened(self_deaf));
@@ -469,4 +506,52 @@ fn run_voice_loop(
         let _ = runtime.block_on(active.leave());
     }
     let _ = audio_tx.send(MediaCommand::ClearRemoteAudio);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct NoopShard;
+
+    #[async_trait::async_trait]
+    impl VoiceUpdate for NoopShard {
+        async fn update_voice_state(
+            &self,
+            _guild_id: GuildId,
+            _channel_id: Option<ChannelId>,
+            _self_deaf: bool,
+            _self_mute: bool,
+        ) -> songbird::error::JoinResult<()> {
+            Ok(())
+        }
+    }
+
+    /// Regression: constructing a `Call` off-runtime used to panic with
+    /// "there is no reactor running", killing the voice thread before any op-4
+    /// or voice websocket existed.
+    #[test]
+    fn call_construction_has_tokio_context() {
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_all()
+            .build()
+            .expect("voice runtime");
+        let (mic_tx, mic_rx) = crossbeam_channel::unbounded::<Vec<f32>>();
+        let (_audio_tx, _audio_rx) = crossbeam_channel::unbounded::<MediaCommand>();
+        let (_event_tx, _event_rx) = crossbeam_channel::unbounded::<VoiceEvent>();
+        let shard: Arc<dyn VoiceUpdate + Send + Sync> = Arc::new(NoopShard);
+
+        let call = build_call(
+            &runtime,
+            GuildId(NonZeroU64::new(1).unwrap()),
+            UserId(NonZeroU64::new(2).unwrap()),
+            shard,
+            &mic_rx,
+            &_audio_tx,
+            &_event_tx,
+        );
+        drop(call);
+        drop(mic_tx);
+    }
 }

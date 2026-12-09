@@ -1649,14 +1649,23 @@ impl AshcordApp {
                 guild_id.clone().unwrap_or_default()
             };
             if !voice_guild.is_empty() && !user_id.is_empty() {
-                let _ = voice.send(VoiceCommand::Join {
+                if let Err(error) = voice.send(VoiceCommand::Join {
                     guild_id: voice_guild,
                     channel_id: channel_id.clone(),
                     user_id,
                     self_mute: self.mic_muted,
                     self_deaf: self.deafened,
                     is_dm,
-                });
+                }) {
+                    // The runtime thread is gone (or panicked): do not leave the
+                    // UI pretending we are in a call nobody can see.
+                    self.last_error = Some(error.clone());
+                    self.rest_status = format!("Voice join failed: {error}");
+                    self.call = None;
+                    self.active_voice_channel = None;
+                    let _ = self.audio.send(MediaCommand::StopInput);
+                    return;
+                }
             }
             if is_dm {
                 // DMs use CALL_CONNECT (op 13); the voice server then addresses

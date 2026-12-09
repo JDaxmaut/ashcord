@@ -74,4 +74,8 @@ docs/                          # architecture, decisions
   calls share the media path; DMs are signalled with op 13 and use the DM channel id as
   the voice server id. `CALL_CREATE` / `CALL_UPDATE` / `CALL_DELETE` drive the incoming-call
   prompt (accept joins, decline posts `call/stop-ringing`).
+- Songbird constructs its driver tasks inside `Call::from_config`; the voice
+  runtime must enter its Tokio context (`Runtime::enter`) for that call or the
+  voice thread panics before op 4 is ever sent. There is a unit test guarding
+  this.
 - Plugin WASM host API surface should be versioned before third-party plugins.

@@ -82,8 +82,12 @@ Run from `D:\ashcord`:
   - `ashcord-core`: 12 passed (settings round-trip, theme validation/hex parse, token presence, REST token/channel classification/order, gateway backoff/resume/name resolution)
   - `ashcord-media`: 6 passed (gate close on silence, denoise frame, bypass, chunking, exact-length streaming, engine spawn/stop)
   - `ashcord-plugins`: 3 passed (capability check, contribution registration, scan/enable)
-  - `ashcord-ui`: 4 passed (file sizes, timestamp/day parsing, Discord syntax preprocessing)
+  - `ashcord-ui`: 5 passed (file sizes, timestamp/day parsing, Discord syntax preprocessing, Songbird `Call` construction inside a Tokio runtime)
 - `cargo build -p ashcord-desktop --message-format=short` — PASS
+- Voice media smoke test with a real account: a headless probe sent op 4,
+  received its own `VOICE_STATE_UPDATE` + `VOICE_SERVER_UPDATE`, completed the
+  DAVE E2EE handshake, and reported `VOICE CONNECTED (media active)` against a
+  live guild voice channel.
 - GUI smoke test with a real Discord account: Gateway reached READY, guilds and
   channels loaded, friend list and DMs loaded, DM history rendered with day
   separators and markdown links, guild member list loaded with presence, inline
