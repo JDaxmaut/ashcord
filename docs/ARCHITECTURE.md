@@ -49,6 +49,16 @@ docs/                          # architecture, decisions
   custom emoji/sticker packs (local mapping/render), local profile/banner preview overrides.
 - Settings UI previews changes immediately.
 
+### Secrets / token storage
+- The Discord token never goes to `settings.json`. `crates/ashcord-core/src/secrets.rs`
+  stores it in the OS credential vault (Windows Credential Manager via
+  `CredWriteW`/`CredReadW`, DPAPI-encrypted per user); non-Windows builds fall back
+  to a `0600` file under the config dir.
+- `DiscordSettings::token` is `skip_serializing`, so normal saves cannot leak it.
+  `AppSettings::load_with_secrets` hydrates it from the vault and migrates a legacy
+  plaintext token out of the file on first launch.
+- Passwords are only used for the login request and are never persisted.
+
 ### 3) Plugin system
 - Manifest (`plugin.toml`/`plugin.json`): id, name, version, api_version, permissions, entry.
 - Two-phase MVP:

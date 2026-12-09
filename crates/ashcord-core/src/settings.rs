@@ -123,9 +123,11 @@ impl Default for PluginSettings {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
 #[serde(default)]
 pub struct DiscordSettings {
-    /// MVP convenience: user can paste their own Discord account token locally.
-    /// Stored in local settings file; do NOT share this file. Real builds should
-    /// migrate to OS keychain/credential storage.
+    /// Discord account token. It is hydrated from the OS credential vault at
+    /// startup and deliberately never serialized into `settings.json`; the
+    /// field only stays deserializable so old plaintext files migrate instead
+    /// of logging the user out.
+    #[serde(skip_serializing)]
     pub token: Option<String>,
     pub token_present: bool,
     pub api_base: Option<String>,
@@ -133,6 +135,8 @@ pub struct DiscordSettings {
 }
 
 impl AppSettings {
+    /// Read settings from disk. Pure and side-effect free: the OS vault is not
+    /// touched, so tests and tools can inspect the file directly.
     pub fn load(path: &std::path::Path) -> crate::Result<Self> {
         if !path.exists() {
             return Ok(Self::default());
@@ -140,6 +144,49 @@ impl AppSettings {
         let text = std::fs::read_to_string(path)?;
         let settings = serde_json::from_str(&text)?;
         Ok(settings)
+    }
+
+    /// Read settings and hydrate the Discord token from the OS vault, migrating
+    /// any legacy plaintext token out of `settings.json` on first launch.
+    pub fn load_with_secrets(path: &std::path::Path) -> crate::Result<Self> {
+        let mut settings = Self::load(path)?;
+
+        // One-time migration: older builds wrote the token as plaintext JSON.
+        // Move it into the OS vault and immediately rewrite the file without it.
+        if let Some(token) = settings
+            .discord
+            .token
+            .clone()
+            .filter(|token| !token.trim().is_empty())
+        {
+            match crate::secrets::store_token(&token) {
+                Ok(()) => {
+                    settings.discord.token = None;
+                    settings.discord.token_present = true;
+                    // Ignore write errors here: the token now lives in the vault,
+                    // and a failed rewrite only means the plaintext lingers until
+                    // the next successful save.
+                    let _ = settings.save(path);
+                    settings.discord.token = Some(token);
+                }
+                Err(error) => {
+                    tracing::warn!("could not migrate Discord token to OS vault: {error}");
+                }
+            }
+        }
+
+        if settings.discord.token.is_none() {
+            settings.hydrate_token()?;
+        }
+
+        Ok(settings)
+    }
+
+    /// Load the token from the OS vault into memory and refresh `token_present`.
+    pub fn hydrate_token(&mut self) -> crate::Result<()> {
+        self.discord.token = crate::secrets::load_token()?;
+        self.discord.token_present = self.discord.token.is_some();
+        Ok(())
     }
 
     pub fn save(&self, path: &std::path::Path) -> crate::Result<()> {
@@ -167,6 +214,39 @@ mod tests {
         s.save(&path).unwrap();
         let loaded = AppSettings::load(&path).unwrap();
         assert_eq!(s, loaded);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// Regression: the Discord token must never be written to settings.json.
+    #[test]
+    fn token_is_not_serialized_to_disk() {
+        let dir = std::env::temp_dir().join(format!("ashcord-test-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("settings.json");
+        let mut s = AppSettings::default();
+        s.discord.token = Some("super-secret-token-value".to_string());
+        s.discord.token_present = true;
+        s.save(&path).unwrap();
+
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(
+            !text.contains("super-secret-token-value"),
+            "token leaked into settings.json: {text}"
+        );
+        assert!(!text.contains("\"token\""), "token field was serialized");
+
+        // Old plaintext files still deserialize so migration can pick them up.
+        std::fs::write(
+            &path,
+            r#"{"discord":{"token":"legacy-plaintext-token","token_present":true}}"#,
+        )
+        .unwrap();
+        let legacy = AppSettings::load(&path).unwrap();
+        assert_eq!(
+            legacy.discord.token.as_deref(),
+            Some("legacy-plaintext-token")
+        );
+
         let _ = std::fs::remove_dir_all(dir);
     }
 }

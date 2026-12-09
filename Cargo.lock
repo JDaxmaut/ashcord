@@ -232,6 +232,7 @@ dependencies = [
  "tungstenite 0.24.0",
  "url",
  "uuid",
+ "windows-sys 0.59.0",
 ]
 
 [[package]]

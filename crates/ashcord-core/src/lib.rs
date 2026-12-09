@@ -5,6 +5,7 @@ pub mod discord;
 pub mod events;
 pub mod gateway;
 pub mod rest;
+pub mod secrets;
 pub mod settings;
 pub mod theme;
 

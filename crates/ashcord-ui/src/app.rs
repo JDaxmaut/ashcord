@@ -318,6 +318,9 @@ pub struct AshcordApp {
     login_mfa: String,
     login_mfa_ticket: Option<String>,
     login_status: String,
+    /// Token text field contents. Masked, and intentionally not populated from
+    /// the stored token so it is never shown on screen.
+    token_input: String,
     login_result_rx:
         Option<std::sync::mpsc::Receiver<Result<ashcord_core::discord::LoginResult, String>>>,
 
@@ -602,7 +605,7 @@ impl AshcordApp {
             cache_dir: "./cache".into(),
             images_cache_dir: "./cache/images".into(),
         });
-        let settings = AppSettings::load(&paths.settings_file).unwrap_or_default();
+        let settings = AppSettings::load_with_secrets(&paths.settings_file).unwrap_or_default();
         // Ship bundled themes into the user themes dir on first run.
         for (file, body) in [
             (
@@ -689,6 +692,7 @@ impl AshcordApp {
             login_mfa: String::new(),
             login_mfa_ticket: None,
             login_status: "Not logged in. Use email/password or a token.".to_string(),
+            token_input: String::new(),
             login_result_rx: None,
             rest: None,
             gateway: None,
@@ -1016,7 +1020,8 @@ impl AshcordApp {
                 }
             }
             Message::TokenChanged(v) => {
-                let trimmed = v.trim().to_string();
+                self.token_input = v;
+                let trimmed = self.token_input.trim().to_string();
                 self.settings.discord.token = if trimmed.is_empty() {
                     None
                 } else {
@@ -1024,29 +1029,61 @@ impl AshcordApp {
                 };
                 self.settings.discord.token_present = self.settings.discord.token.is_some();
                 self.discord_status = if self.settings.discord.token_present {
-                    "Token entered. Press Save to connect.".to_string()
+                    "Token entered. Press Save to store it in the OS credential vault.".to_string()
                 } else {
                     "No token saved.".to_string()
                 };
             }
             Message::SaveToken => {
+                self.settings.discord.token = self
+                    .settings
+                    .discord
+                    .token
+                    .take()
+                    .map(|token| token.trim().to_string())
+                    .filter(|token| !token.is_empty());
                 self.settings.discord.token_present = self.settings.discord.token.is_some();
-                match self.save_settings() {
-                    Ok(()) => {
-                        self.discord_status = if self.settings.discord.token_present {
-                            "Token saved locally. Connecting to Discord...".to_string()
-                        } else {
-                            "No token saved.".to_string()
-                        };
-                        self.restart_rest();
+                match self.persist_token() {
+                    Ok(()) => match self.save_settings() {
+                        Ok(()) => {
+                            self.token_input.clear();
+                            self.discord_status = if self.settings.discord.token_present {
+                                "Token stored in the OS credential vault. Connecting to Discord..."
+                                    .to_string()
+                            } else {
+                                "No token saved.".to_string()
+                            };
+                            self.restart_rest();
+                        }
+                        Err(e) => {
+                            self.last_error = Some(e.to_string());
+                            self.discord_status = format!(
+                                "Token stored in the vault, but settings failed to save: {e}"
+                            );
+                        }
+                    },
+                    Err(e) => {
+                        self.last_error = Some(e.to_string());
+                        self.discord_status = format!(
+                            "Token NOT saved: the OS credential vault returned an error ({e})."
+                        );
                     }
-                    Err(e) => self.last_error = Some(e.to_string()),
                 }
             }
             Message::ClearToken => {
                 self.settings.discord.token = None;
                 self.settings.discord.token_present = false;
-                self.discord_status = "Token cleared.".to_string();
+                self.token_input.clear();
+                match ashcord_core::secrets::delete_token() {
+                    Ok(()) => {
+                        self.discord_status =
+                            "Token removed from the OS credential vault.".to_string();
+                    }
+                    Err(e) => {
+                        self.last_error = Some(e.to_string());
+                        self.discord_status = format!("Could not clear the stored token: {e}");
+                    }
+                }
                 let _ = self.save_settings();
                 self.restart_rest();
             }
@@ -1485,9 +1522,22 @@ impl AshcordApp {
                     self.login_password.clear();
                     self.login_mfa.clear();
                     self.login_mfa_ticket = None;
+                    let persisted = self.persist_token();
                     let _ = self.save_settings();
-                    self.login_status = "Login successful. Loading Discord servers...".to_string();
-                    self.discord_status = "Logged in (token saved, not connected).".to_string();
+                    self.login_status = match &persisted {
+                        Ok(()) => {
+                            "Login successful. Token stored in the OS credential vault.".to_string()
+                        }
+                        Err(e) => format!(
+                            "Login successful, but the OS credential vault rejected the token: {e}"
+                        ),
+                    };
+                    self.discord_status = match &persisted {
+                        Ok(()) => "Logged in (token stored in the OS vault).".to_string(),
+                        Err(_) => {
+                            "Logged in for this session only (token not persisted).".to_string()
+                        }
+                    };
                     self.restart_rest();
                 } else if outcome.mfa_required {
                     self.login_mfa_ticket = outcome.mfa_ticket.clone();
@@ -2678,6 +2728,22 @@ impl AshcordApp {
 
     fn save_settings(&self) -> ashcord_core::Result<()> {
         self.settings.save(&self.paths.settings_file)
+    }
+
+    /// Mirror the in-memory Discord token into the OS credential vault. The
+    /// token itself is never written to `settings.json`.
+    fn persist_token(&self) -> ashcord_core::Result<()> {
+        match self
+            .settings
+            .discord
+            .token
+            .as_deref()
+            .map(str::trim)
+            .filter(|token| !token.is_empty())
+        {
+            Some(token) => ashcord_core::secrets::store_token(token),
+            None => ashcord_core::secrets::delete_token(),
+        }
     }
 
     fn poll_image_downloads(&mut self) {
@@ -5669,11 +5735,11 @@ impl AshcordApp {
     }
 
     fn view_account(&self) -> Element<'_, Message> {
-        let token_value = self.settings.discord.token.clone().unwrap_or_default();
+        let token_value = self.token_input.clone();
         let status = if self.settings.discord.token_present {
-            "Token saved locally."
+            "Token stored in the OS credential vault (Windows Credential Manager)."
         } else {
-            "No token saved."
+            "No token stored."
         };
         let mfa_hint = if self.login_mfa_ticket.is_some() {
             "MFA ticket received. Enter your 2FA code and press Login again."
@@ -5717,7 +5783,8 @@ impl AshcordApp {
                 text("Existing token (fallback)").size(15).color(TEXT()),
                 text(status).size(13).color(TEXT()),
                 text(format!("Status: {}", self.discord_status)).size(12).color(MUTED()),
-                text_input("Paste Discord token (local only)", &token_value)
+                text_input("Paste Discord token (stored in the OS vault)", &token_value)
+                    .secure(true)
                     .on_input(Message::TokenChanged)
                     .style(input_style())
                     .padding(10),
